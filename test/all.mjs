@@ -33,6 +33,7 @@ const SUITES = [
   ["inspector.mjs", "colour and typeface parsing for the 3.0 inspector"],
   ["copy-format.mjs", "every copy setting still produces a true payload"],
   ["cdp.mjs", "the real content.js, in a real browser", { browser: true }],
+  ["frames.mjs", "Point Mode inside a cross-origin iframe, the real extension", { browser: true }],
 ];
 
 const run = (file) =>

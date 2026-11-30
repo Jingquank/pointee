@@ -43,49 +43,90 @@ async function badgeColor() {
   }
 }
 
-chrome.action.onClicked.addListener(async (tab) => {
-  const isActive = activeTabs.has(tab.id);
+chrome.action.onClicked.addListener((tab) => togglePoint(tab));
 
-  if (isActive) {
-    activeTabs.delete(tab.id);
-  } else {
-    activeTabs.add(tab.id);
-  }
-
-  const nowActive = !isActive;
+// One toggle for the whole tab. Point Mode runs in every frame at once (the
+// iframe round, idea 1): the top page's content script comes from the
+// manifest, and every other frame gets the same bundle here, on demand, so a
+// page full of ad and embed frames pays nothing until Point Mode is used.
+async function togglePoint(tab) {
+  const nowActive = !activeTabs.has(tab.id);
+  if (nowActive) activeTabs.add(tab.id);
+  else activeTabs.delete(tab.id);
 
   chrome.action.setBadgeText({ tabId: tab.id, text: nowActive ? "ON" : "" });
   chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: await badgeColor() });
 
+  if (nowActive) await ensureFrames(tab.id, false);
+  // No frameId: every frame of the tab hears it. Not awaited: a frame that
+  // never finishes loading keeps a broadcast's promise open forever.
+  chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_POINT", active: nowActive }).catch(() => {});
+}
+
+// Injects the content bundle into every frame of the tab that does not have it
+// yet. A frame Chrome will not let an extension into (the PDF viewer, a
+// browser page) is simply missing from the results; the frame around it shows
+// it as locked. `activate` switches the newly injected frames on, for a frame
+// that appeared after Point Mode did.
+async function ensureFrames(tabId, activate) {
+  let results;
   try {
-    await chrome.tabs.sendMessage(tab.id, {
-      type: "TOGGLE_POINT",
-      active: nowActive,
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      // Without it the call waits for every frame to go idle, and a frame
+      // stuck loading (a blocked navigation) never does.
+      injectImmediately: true,
+      func: () => Boolean(window.__pntContentLoaded),
     });
   } catch {
-    // Content script not yet injected — inject it first
-    if (nowActive) {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: INJECT_JS,
-      });
-      await chrome.scripting.insertCSS({
-        target: { tabId: tab.id },
-        files: INJECT_CSS,
-      });
-      await chrome.tabs.sendMessage(tab.id, {
-        type: "TOGGLE_POINT",
-        active: true,
-      });
+    return [];
+  }
+  const missing = results.filter((r) => !r.result).map((r) => r.frameId);
+  if (!missing.length) return [];
+  await chrome.scripting.insertCSS({ target: { tabId, frameIds: missing }, files: INJECT_CSS }).catch(() => {});
+  await chrome.scripting.executeScript({ target: { tabId, frameIds: missing }, injectImmediately: true, files: INJECT_JS }).catch(() => {});
+  if (activate) {
+    for (const frameId of missing) {
+      chrome.tabs.sendMessage(tabId, { type: "TOGGLE_POINT", active: true }, { frameId }).catch(() => {});
     }
   }
-});
+  return missing;
+}
 
 // Handle messages from content script
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "DEACTIVATE" && sender.tab) {
     activeTabs.delete(sender.tab.id);
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: "" });
+    // Escape in any frame switches off every frame.
+    chrome.tabs.sendMessage(sender.tab.id, { type: "TOGGLE_POINT", active: false }).catch(() => {});
+  }
+
+  // The frames' bus. Every message between the Pointee instances of one tab
+  // goes through here rather than through window.postMessage, so a page can
+  // neither read nor forge it. `to` is "top", "all", or a frameId; the
+  // sender's own frameId rides along so the top frame can answer it.
+  if (msg.type === "PNT_BUS" && sender.tab) {
+    const out = { ...msg, fromFrameId: sender.frameId };
+    const tabId = sender.tab.id;
+    const sent = msg.to === "top"
+      ? chrome.tabs.sendMessage(tabId, out, { frameId: 0 })
+      : typeof msg.to === "number"
+        ? chrome.tabs.sendMessage(tabId, out, { frameId: msg.to })
+        : chrome.tabs.sendMessage(tabId, out);
+    sent.then((r) => sendResponse(r), () => sendResponse(null));
+    return true; // keeps the message channel open for the async reply
+  }
+
+  // A frame Point Mode has not reached yet: one that loaded after it was
+  // switched on, or the content of an iframe the pointer just found.
+  if (msg.type === "PNT_ENSURE_FRAMES" && sender.tab) {
+    const tabId = sender.tab.id;
+    ensureFrames(tabId, activeTabs.has(tabId)).then(
+      (missing) => sendResponse({ injected: missing.length }),
+      () => sendResponse({ injected: 0 })
+    );
+    return true;
   }
 
   // The gear in the page can't open the options page itself —

@@ -240,6 +240,10 @@
 .pnt-redlining #pnt-toolbar {
   visibility: hidden;
   pointer-events: none;
+  /* The Map picture is a copy of the page with its own inline styles, and a
+     copied node that says visibility:visible shows through a hidden parent.
+     Opacity cannot be undone by a child: the card goes whole (Break E3b). */
+  opacity: 0 !important;
 }
 
 /* visibility normally inherits, but every node inside the toolbar declares
@@ -941,6 +945,14 @@
   transform: rotateX(56deg) rotateZ(-45deg) translateZ(var(--insp-lift, 0px));
   transform-style: preserve-3d;
   transition: transform var(--pnt-duration) var(--pnt-ease), opacity var(--pnt-duration) var(--pnt-ease);
+}
+/* A plane's copy stays on its plane. A copy can lay out wider than the
+   element did — a <tr> lifted out of its table, text that no longer wraps —
+   and on a tilted plane that overflow runs out of the pane and across the
+   sheet. A few pixels past the edge are kept for the shadow layer. */
+#pnt-label .pnt-insp-plane .pnt-insp-cbox {
+  overflow: clip;
+  overflow-clip-margin: 6px;
 }
 #pnt-label .pnt-insp-glass {
   position: absolute;
@@ -2870,6 +2882,10 @@ html.pnt-capturing.pnt-grabbing #pnt-toolbar,
 html.pnt-capturing.pnt-grabbing #pnt-tip,
 [data-pnt-capture-hide] {
   visibility: hidden !important;
+  /* Children that reset visibility (the toolbar's all:initial buttons, the
+     card's page copies) would still be photographed; opacity reaches them all
+     (Break C1). */
+  opacity: 0 !important;
   transition: none !important;
   animation: none !important;
 }
@@ -3175,3 +3191,199 @@ html.pnt-capturing.pnt-grabbing #pnt-tip,
   border-radius: calc(var(--pnt-rail) / 2);
   background: var(--pnt-rail-tint);
 }
+
+/* ===== Frames =====
+   Point Mode inside iframes (the iframe round). See the Frames section of
+   content.js. */
+
+/* Another frame holds the hover: this frame's hover chrome goes quiet. */
+#pnt-overlay-container.pnt-idle,
+#pnt-label.pnt-idle {
+  visibility: hidden !important;
+}
+/* The card carries copies of the page that may declare themselves visible;
+   opacity reaches them (the outline container has none). */
+#pnt-label.pnt-idle {
+  opacity: 0 !important;
+}
+
+/* A frame whose chrome the top frame draws keeps its own laid out, unseen.
+   The top frame's copy never carries this class. */
+.pnt-mirrored #pnt-overlay-container,
+.pnt-mirrored #pnt-label,
+.pnt-mirrored #pnt-toolbar,
+.pnt-mirrored #pnt-tip,
+.pnt-mirrored #pnt-toast {
+  visibility: hidden !important;
+  /* Nothing of it may paint or be hit, whatever its children declare (Break
+     B4c): opacity and a clip-path that keeps no pixel are inherited by every
+     descendant, and the clip takes hit-testing with it. It is still laid out,
+     so it can still be measured. */
+  opacity: 0 !important;
+  clip-path: inset(50%) !important;
+  pointer-events: none !important;
+}
+.pnt-mirrored #pnt-overlay-container *,
+.pnt-mirrored #pnt-label *,
+.pnt-mirrored #pnt-toolbar *,
+.pnt-mirrored #pnt-tip *,
+.pnt-mirrored #pnt-toast * {
+  pointer-events: none !important;
+}
+/* Laid out against the whole tab, not this frame's viewport (Break D3b). */
+.pnt-mirrored #pnt-label { max-width: 460px; }
+.pnt-mirrored #pnt-label:not(.pnt-insp-live) { max-width: 320px; }
+
+/* The top frame's copy of a frame's chrome: a shadow root over the tab,
+   moved to where the frame sits. Its own descendants are position:fixed, and
+   the transform makes this host the box they are fixed to. */
+#pnt-mirror {
+  all: initial;
+  position: fixed !important;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: var(--pnt-z-chrome);
+  pointer-events: none;
+}
+
+/* Idea 1: the hover crossed an <iframe>'s edge. A hairline, for a moment. */
+#pnt-overlay-container > #pnt-seam {
+  /* It flashes exactly when the hover leaves this document, which is when
+     the container around it goes idle. */
+  visibility: visible !important;
+  border: 1px dotted rgb(from var(--pnt-accent) r g b / 0.6);
+  border-radius: 0;
+  opacity: 0;
+  transition: opacity var(--pnt-duration-slow) var(--pnt-ease);
+}
+#pnt-overlay-container > #pnt-seam.pnt-seam-on {
+  opacity: 1;
+  transition: none;
+}
+
+/* Idea 11: a frame Pointee cannot get into, hatched. */
+#pnt-overlay-container.pnt-frame-locked #pnt-content-box {
+  background: repeating-linear-gradient(135deg,
+    rgb(from var(--pnt-text-3) r g b / 0.18) 0 1px,
+    transparent 1px 7px);
+}
+
+#pnt-label .pnt-insp-locked {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--pnt-sm);
+  padding: var(--pnt-xs) 0 var(--pnt-sm);
+  margin-bottom: var(--pnt-xs);
+  border-bottom: 1px solid var(--pnt-border-1);
+  color: var(--pnt-text-2);
+  white-space: normal;
+}
+#pnt-label .pnt-insp-locked b {
+  display: block;
+  color: var(--pnt-text-1);
+  font-weight: var(--pnt-weight-medium);
+}
+#pnt-label .pnt-insp-locked i {
+  display: block;
+  font-style: normal;
+  color: var(--pnt-text-3);
+  font-size: var(--pnt-text-sm);
+}
+
+/* Idea 9: where a selection inside a frame is, each step a click. */
+/* It wraps rather than squeezing every step to an ellipsis: a step is only
+   worth showing if it can be read. */
+#pnt-label .pnt-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 420px;
+  padding: var(--pnt-sm) var(--pnt-md) 0;
+  white-space: nowrap;
+  color: var(--pnt-text-3);
+  font: var(--pnt-weight-regular) var(--pnt-text-sm)/var(--pnt-leading-tight) var(--pnt-font-mono);
+}
+#pnt-label .pnt-crumb button {
+  all: unset;
+  flex: 0 1 auto;
+  min-width: 2ch;
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 4px;
+  border-radius: var(--pnt-radius-xs);
+  color: var(--pnt-text-2);
+  cursor: pointer;
+}
+#pnt-label .pnt-crumb button:hover {
+  background: var(--pnt-surface-2);
+  color: var(--pnt-text-1);
+}
+#pnt-label .pnt-crumb button:focus-visible {
+  outline: 2px solid var(--pnt-focus);
+  outline-offset: 1px;
+}
+#pnt-label .pnt-crumb-host,
+#pnt-label .pnt-crumb-far {
+  flex: 0 1 auto;
+  min-width: 2ch;
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--pnt-text-4);
+  padding: 1px 2px;
+}
+#pnt-label .pnt-crumb-sep {
+  flex: none;
+  color: var(--pnt-text-4);
+}
+#pnt-label .pnt-crumb-hop {
+  flex: none;
+  display: inline-flex;
+  color: var(--pnt-accent);
+}
+#pnt-label .pnt-crumb-hop svg {
+  width: 12px;
+  height: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #pnt-overlay-container > #pnt-seam { transition: none; }
+}
+
+/* Laid over a locked <iframe> while it is hovered or selected, so the pointer
+   stays in this document: a frame's own document would swallow the clicks. */
+.pnt-frame-shield {
+  all: initial;
+  position: fixed;
+  z-index: var(--pnt-z-overlay);
+  pointer-events: auto;
+  cursor: default;
+  background: transparent;
+}
+
+/* Idea 43: the top page holds still while a frame captures, and the pointer
+   that tried to scroll it is told why. */
+#pnt-hold-tip {
+  all: initial;
+  position: fixed;
+  z-index: 2147483647;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--pnt-duration-fast, 120ms) ease-out;
+  background: var(--pnt-glass);
+  -webkit-backdrop-filter: blur(var(--pnt-blur)) saturate(1.15);
+  backdrop-filter: blur(var(--pnt-blur)) saturate(1.15);
+  border: 1px solid var(--pnt-border-2);
+  border-radius: var(--pnt-radius-md);
+  box-shadow: var(--pnt-shadow-1);
+  padding: 3px 7px;
+  color: var(--pnt-text-1);
+  font: var(--pnt-weight-medium) var(--pnt-text-sm)/var(--pnt-leading-tight) var(--pnt-font-sans);
+  white-space: nowrap;
+}
+#pnt-hold-tip.pnt-hold-on { opacity: 1; }

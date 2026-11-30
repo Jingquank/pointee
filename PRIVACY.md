@@ -40,7 +40,7 @@ The extension requests the following permissions, used solely for its core funct
 - **activeTab** — to read element information on the current page when you activate Point Mode
 - **clipboardWrite** — to copy element information and screenshots to your clipboard
 - **storage** — to remember your settings on this device: the theme and your measuring, editing, copying and screenshot preferences. Nothing else is stored, and none of it ever leaves your browser. See *Data Storage* below.
-- **scripting** — to inject the inspector into tabs that were already open when the extension was installed or updated. Without it, those tabs need a reload before Point Mode works.
+- **scripting** — to inject the inspector into tabs that were already open when the extension was installed or updated. Without it, those tabs need a reload before Point Mode works. When you switch Point Mode on, it is also injected into the frames inside the tab (an embedded document, such as an artifact), so elements inside them can be inspected; the copies in each frame talk to each other only through the extension's own messaging, and nothing leaves your browser.
 - **Content script matches (`<all_urls>`)** — to allow the inspector to run on any webpage you choose to inspect
 - **host_permissions (`<all_urls>`)** — to re-request stylesheets the page itself is not allowed to read, so the Edit panel can name the design tokens they define (see *Stylesheet fetching* below), and to capture the visible tab when you take a screenshot. Only ever used for those two.
 

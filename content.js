@@ -1,6 +1,12 @@
 (() => {
   "use strict";
 
+  // The bundle can arrive twice in one frame: from the manifest, and from the
+  // worker injecting every frame when Point Mode starts. The second copy must
+  // not register a second set of listeners.
+  if (window.__pntContentLoaded) return;
+  window.__pntContentLoaded = true;
+
   // ===== State =====
   let probeActive = false;
   let hoveredElement = null;
@@ -110,6 +116,8 @@
     "pnt-text-editor",
     "pnt-probe-cell",
     "pnt-shot-studio",
+    "pnt-mirror",
+    "pnt-hold-tip",
   ];
   const OUR_CHROME = OUR_ROOTS.map((id) => `#${id}`).join(",");
   const OUR_PREFIX = "pnt-";
@@ -461,6 +469,8 @@
     // Feather, like the rest: the inspector's two pictures, Map and Layers.
     image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
     layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    // Feather's lock: a frame Pointee cannot get into (idea 11).
+    lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
     grip: '<svg viewBox="0 8 8 14" fill="currentColor" stroke="none"><circle cx="2" cy="10" r="1.1"/><circle cx="6" cy="10" r="1.1"/><circle cx="2" cy="15" r="1.1"/><circle cx="6" cy="15" r="1.1"/><circle cx="2" cy="20" r="1.1"/><circle cx="6" cy="20" r="1.1"/></svg>',
   };
 
@@ -493,7 +503,7 @@
     Boolean(el && typeof el.textContent === "string" && el.textContent.trim().length > 0);
 
   // ===== Message Listener =====
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "TOGGLE_POINT") {
       if (msg.active && !probeActive) {
         activate();
@@ -501,7 +511,1098 @@
         deactivate();
       }
     }
+    if (msg.type === "PNT_BUS") return onBus(msg, sendResponse);
   });
+
+  // ===== Frames =====
+  // Point Mode inside iframes (the iframe round: ideas 1, 8, 9, 10 and 11).
+  //
+  // Every frame of the tab runs its own copy of this file, and each one hovers,
+  // selects, copies and edits in its own document, exactly as on a page with no
+  // frames. What the frames add is three things:
+  //
+  //   Geometry — each frame tells the frames inside it where they sit in the
+  //   tab (a window.postMessage handshake, since only the parent can measure
+  //   its <iframe>). A frame then lays its chrome out against the whole tab,
+  //   not against its own small viewport.
+  //
+  //   The mirror — a frame's chrome (outline, card, toolbar, tooltip, toast) is
+  //   drawn by the top frame, in a shadow root over the tab, so the iframe's
+  //   edge never cuts it (idea 8). The frame keeps its own chrome laid out but
+  //   invisible, and every click on the mirror is played back on the original.
+  //
+  //   The bus — selection and hover belong to one frame at a time, the clipboard
+  //   and the studio live in the top frame, and Escape reaches whichever frame
+  //   holds the selection. These go through the extension's own messaging
+  //   (background.js relays them), so a page can neither read nor forge them.
+  //
+  // The handshake and the geometry are the only things that travel by
+  // postMessage; a page that forges them can at most misplace the chrome.
+
+  const IN_FRAME = (() => {
+    try { return window.top !== window; } catch { return true; }
+  })();
+  const FRAME_TOKEN = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  // The roots the top frame draws for a frame. The edit panel and its popovers
+  // stay in the frame: they hold focus and typing, which a copy cannot.
+  const MIRROR_ROOTS = ["pnt-overlay-container", "pnt-label", "pnt-toolbar", "pnt-tip", "pnt-toast"];
+  const MIRROR_ROOT_SET = new Set(MIRROR_ROOTS);
+  // How long a frame gets to answer before its <iframe> is shown as locked.
+  const FRAME_ANSWER_MS = 1500;
+
+  // In a frame: where this frame sits in the tab, from its parent. null until
+  // the parent answers; the chrome stays the frame's own until then.
+  let frameGeo = null;
+  // In any frame: the frames inside this document that answered, by token.
+  const childFrames = new Map();
+  // Which frame holds the hover and the selection, by token.
+  let hoverOwner = null;
+  let selectOwner = null;
+  // Top frame only: frameIds of the frames that have talked to it.
+  const frameIds = new Map();
+  let frameHelloTimer = null;
+  let frameGeoTimer = null;
+  let frameActivatedAt = 0;
+  let frameEnsureAsked = new WeakSet();
+  // The newest hover or selection claim seen, by the time it was made. Claims
+  // cross the bus out of order; only a newer one may take over (Break A1).
+  let ownerT = 0;
+  // <iframe>s still showing their initial empty document while the real one
+  // loads (Break D4): an element like any other until it arrives.
+  const loadingFrames = new WeakSet();
+  // The parent's side of each frame's document coming and going.
+  let frameDomObs = null;
+  let frameResizeObs = null;
+  let frameSettleTimer = null;
+  // In a frame: the top frame's scroll is held while this frame captures.
+  let frameShotHeld = false;
+
+  function busSend(msg) {
+    try {
+      return chrome.runtime.sendMessage({ type: "PNT_BUS", from: FRAME_TOKEN, ...msg }).catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+
+  function onBus(msg, reply) {
+    if (msg.from === FRAME_TOKEN) return false; // our own broadcast, echoed
+    if (msg.fromFrameId !== undefined && !IN_FRAME) frameIds.set(msg.from, msg.fromFrameId);
+    switch (msg.kind) {
+      case "owner":
+        onOwner(msg);
+        return false;
+      case "mirror":
+        if (IN_FRAME) return false;
+        applyMirror(msg).then(() => reply({ ok: true }), () => reply({ ok: false }));
+        return true;
+      case "mirror-off":
+        if (!IN_FRAME) removeMirror(msg.from);
+        return false;
+      case "mirror-event":
+        playMirrorEvent(msg);
+        return false;
+      case "clip-text":
+        if (IN_FRAME) return false;
+        topWriteText(msg.text).then(reply);
+        return true;
+      case "clip-image":
+        if (IN_FRAME) return false;
+        topWriteImage(msg.dataUrl, msg.name, msg.fallback).then(reply);
+        return true;
+      case "studio":
+        if (!IN_FRAME) openStudioFromFrame(msg);
+        return false;
+      case "key":
+        // A capture in progress is the innermost layer here too (Break C2).
+        if (msg.key === "Escape" && probeActive) {
+          if (shotRun) stopShot();
+          else escapeStep();
+        }
+        return false;
+      case "frame-gone":
+        if (!IN_FRAME) frameGone(msg.token);
+        return false;
+      case "owners-gone":
+        clearOwners(msg.tokens);
+        return false;
+      case "hold":
+        if (!IN_FRAME) holdTopScroll(Boolean(msg.on));
+        return false;
+      case "reveal":
+        if (IN_FRAME) return false;
+        revealTabRect(msg.rect).then(reply, () => reply({ ok: false }));
+        return true;
+    }
+    return false;
+  }
+
+  // A claim's time on one clock every frame shares.
+  function ownerNow() {
+    return performance.timeOrigin + performance.now();
+  }
+
+  // ----- Owners -----
+  // A frame that starts hovering, or selects, says so; every other frame lets
+  // go of its own. Said only when the owner changes, so a mousemove costs
+  // nothing on the bus.
+  function claimHover() {
+    if (hoverOwner === FRAME_TOKEN) return;
+    const was = hoverOwner;
+    hoverOwner = FRAME_TOKEN;
+    flashSeamBetween(was, FRAME_TOKEN);
+    busSend({ to: "all", kind: "owner", what: "hover", was });
+  }
+
+  // Last pointer wins (Break A1): whether the pointer is in this document is
+  // read from this document's own events, which always arrive in order — not
+  // from claims crossing the bus, which do not. A frame the pointer is in
+  // keeps its hover whatever claim arrives; a frame the pointer left lets go
+  // by itself, on the event that says it left.
+  let pointerInside = false;
+
+  function onFramePointerOut(e) {
+    if (!probeActive) return;
+    const to = e.relatedTarget;
+    // Out of the window (into the page around a frame), or onto an <iframe>
+    // whose document takes the pointer from here.
+    if (to && !isLiveFrame(to)) return;
+    pointerInside = false;
+    if (!selectedElement && hoveredElement) idleHover();
+  }
+
+  function claimSelection() {
+    selectOwner = FRAME_TOKEN;
+    hoverOwner = FRAME_TOKEN;
+    ownerT = ownerNow();
+    busSend({ to: "all", kind: "owner", what: "select", t: ownerT });
+  }
+
+  function onOwner(msg) {
+    if (!probeActive) return;
+    // The last pointer wins: a claim made before the newest one this frame
+    // knows of arrived late, and is old news.
+    // Selections cross the bus out of order too: only a newer one takes over.
+    if (msg.what === "select" && typeof msg.t === "number") {
+      if (msg.t < ownerT) return;
+      ownerT = msg.t;
+    }
+    if (msg.what === "hover") {
+      hoverOwner = msg.from;
+      flashSeamBetween(msg.was, msg.from);
+      // A claim from a frame the pointer already left, arriving late.
+      if (!selectedElement && !pointerInside) idleHover();
+    } else if (msg.what === "release") {
+      if (selectOwner === msg.from) selectOwner = null;
+    } else if (msg.what === "select") {
+      selectOwner = msg.from;
+      hoverOwner = msg.from;
+      if (selectedElement) deselectElement();
+      idleHover();
+    }
+  }
+
+  // The hover chrome goes quiet without forgetting where it was, so the next
+  // hover in this frame glides from there.
+  function idleHover() {
+    hoveredElement = null;
+    overlayContainer?.classList.add("pnt-idle");
+    labelEl?.classList.add("pnt-idle");
+    hideTip();
+  }
+
+  function wakeHover() {
+    overlayContainer?.classList.remove("pnt-idle");
+    labelEl?.classList.remove("pnt-idle");
+  }
+
+  // Idea 1's only trace of the boundary: a dotted hairline around the <iframe>
+  // for a moment when the hover crosses into it or out of it.
+  function flashSeamBetween(a, b) {
+    for (const [token, c] of childFrames) {
+      if ((token === a) !== (token === b)) flashSeam(c.el);
+    }
+  }
+
+  let seamTimer = null;
+  function flashSeam(frameEl) {
+    if (!overlayContainer || !frameEl.isConnected) return;
+    let seam = overlayContainer.querySelector("#pnt-seam");
+    if (!seam) {
+      seam = document.createElement("div");
+      seam.id = "pnt-seam";
+      overlayContainer.appendChild(seam);
+    }
+    const r = frameEl.getBoundingClientRect();
+    Object.assign(seam.style, { top: r.top + "px", left: r.left + "px", width: r.width + "px", height: r.height + "px" });
+    seam.classList.remove("pnt-seam-on");
+    void seam.offsetWidth;
+    seam.classList.add("pnt-seam-on");
+    clearTimeout(seamTimer);
+    seamTimer = setTimeout(() => seam.classList.remove("pnt-seam-on"), 600);
+  }
+
+  // ----- Handshake and geometry -----
+  function startFrames() {
+    frameActivatedAt = Date.now();
+    window.addEventListener("message", onFrameMessage);
+    if (IN_FRAME) {
+      // The parent may switch on after this frame does; keep asking until it
+      // answers.
+      const hello = () => window.parent.postMessage({ __pnt: 1, kind: "hello", token: FRAME_TOKEN, blank: location.href === "about:blank" }, "*");
+      hello();
+      let tries = 0;
+      frameHelloTimer = setInterval(() => {
+        if (frameGeo || ++tries > 40) { clearInterval(frameHelloTimer); frameHelloTimer = null; return; }
+        hello();
+      }, 250);
+      startMirror();
+    }
+    // Frames move without telling anyone (a layout shift, an animation), so the
+    // geometry is also re-sent on a slow beat; it only goes out when it changed.
+    frameGeoTimer = setInterval(() => {
+      pushFrameGeo();
+      syncFrameShields();
+    }, 400);
+    // A scroll moves every frame in this document in the same frame of video,
+    // so it is passed on at once rather than on the beat (Break B1).
+    window.addEventListener("scroll", onFramesScroll, { capture: true, passive: true });
+    document.addEventListener("pointerout", onFramePointerOut, true);
+    window.addEventListener("resize", onFramesResize, { passive: true });
+    // An <iframe> that loads a new document (a reload, a navigation, the real
+    // page after a slow start) has lost its Pointee (Breaks D2, D4).
+    document.addEventListener("load", onChildFrameLoad, true);
+    // An <iframe> taken out of the page takes its chrome with it (Break D1).
+    frameDomObs = new MutationObserver(onFramesDomChange);
+    frameDomObs.observe(document.documentElement, { childList: true, subtree: true });
+    frameResizeObs = new ResizeObserver(() => pushFrameGeo());
+  }
+
+  function onFramesScroll() {
+    if (childFrames.size) pushFrameGeo();
+  }
+
+  // After the window stops changing size, everything is measured once more, so
+  // what moved after the last resize event still lands (Break B3b).
+  function onFramesResize() {
+    pushFrameGeo();
+    clearTimeout(frameSettleTimer);
+    frameSettleTimer = setTimeout(() => {
+      if (!probeActive) return;
+      for (const c of childFrames.values()) c.sent = "";
+      pushFrameGeo();
+      onViewportChange();
+      if (IN_FRAME) queueMirror(MIRROR_ROOTS);
+    }, 250);
+  }
+
+  function onFramesDomChange(records) {
+    if (!childFrames.size) return;
+    if (!records.some((r) => r.removedNodes.length)) return;
+    for (const [token, c] of childFrames) if (!c.el.isConnected) dropChildFrame(token);
+  }
+
+  function onChildFrameLoad(e) {
+    const el = e.target;
+    if (!probeActive || !el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) return;
+    if (loadingFrames.delete(el)) syncFrameShields();
+    // Who lives in there now? The document that was there answers with the
+    // same token; a new one has no Pointee yet, or a new token.
+    const loadedAt = Date.now();
+    const old = [...childFrames].filter(([, c]) => c.el === el).map(([t]) => t);
+    try { el.contentWindow.postMessage({ __pnt: 1, kind: "who" }, "*"); } catch { /* gone */ }
+    setTimeout(() => {
+      if (!probeActive) return;
+      for (const t of old) {
+        const c = childFrames.get(t);
+        if (c && c.answeredAt < loadedAt) dropChildFrame(t);
+      }
+      frameEnsureAsked.delete(el);
+      chrome.runtime.sendMessage({ type: "PNT_ENSURE_FRAMES" }).catch(() => {});
+    }, 300);
+  }
+
+  // A frame whose document is gone: what it drew goes, and so does its claim
+  // on the hover or the selection.
+  function dropChildFrame(token) {
+    if (!childFrames.delete(token)) return;
+    if (IN_FRAME) busSend({ to: "top", kind: "frame-gone", token });
+    else frameGone(token);
+  }
+
+  // Top frame: a frame, and every frame inside it, is gone.
+  function frameGone(token) {
+    const gone = [token];
+    for (const [t, m] of mirrors) if (t !== token && m.chain && m.chain.includes(token)) gone.push(t);
+    for (const t of gone) removeMirror(t, true);
+    clearOwners(gone);
+    busSend({ to: "all", kind: "owners-gone", tokens: gone });
+  }
+
+  function clearOwners(tokens) {
+    if (!Array.isArray(tokens)) return;
+    if (tokens.includes(selectOwner)) selectOwner = null;
+    if (tokens.includes(hoverOwner)) hoverOwner = null;
+  }
+
+  function stopFrames() {
+    window.removeEventListener("message", onFrameMessage);
+    window.removeEventListener("scroll", onFramesScroll, { capture: true });
+    document.removeEventListener("pointerout", onFramePointerOut, true);
+    pointerInside = false;
+    window.removeEventListener("resize", onFramesResize);
+    document.removeEventListener("load", onChildFrameLoad, true);
+    frameDomObs?.disconnect();
+    frameResizeObs?.disconnect();
+    frameDomObs = frameResizeObs = null;
+    clearTimeout(frameSettleTimer);
+    clearInterval(frameHelloTimer);
+    clearInterval(frameGeoTimer);
+    frameHelloTimer = frameGeoTimer = null;
+    frameEnsureAsked = new WeakSet();
+    if (!IN_FRAME) holdTopScroll(false);
+    if (IN_FRAME) {
+      stopMirror();
+      try { window.parent.postMessage({ __pnt: 1, kind: "bye", token: FRAME_TOKEN }, "*"); } catch { /* gone */ }
+      document.documentElement.classList.remove("pnt-mirrored");
+    } else {
+      for (const token of [...mirrors.keys()]) removeMirror(token);
+    }
+    frameGeo = null;
+    childFrames.clear();
+    hoverOwner = selectOwner = null;
+  }
+
+  function frameElementFor(win) {
+    for (const el of document.querySelectorAll("iframe, frame")) {
+      try { if (el.contentWindow === win) return el; } catch { /* detached */ }
+    }
+    return null;
+  }
+
+  function onFrameMessage(e) {
+    const d = e.data;
+    if (!probeActive || !d || typeof d !== "object" || d.__pnt !== 1) return;
+    if (d.kind === "hello" && typeof d.token === "string") {
+      const el = frameElementFor(e.source);
+      if (!el) return;
+      // The empty document an <iframe> starts with, while its real page is on
+      // the way: the <iframe> stays a plain element until that page answers
+      // (Break D4).
+      const src = (el.getAttribute("src") || "").trim();
+      if (d.blank && src && !/^about:blank/i.test(src)) {
+        if (!loadingFrames.has(el)) { loadingFrames.add(el); syncFrameShields(); }
+        return;
+      }
+      const known = childFrames.get(d.token);
+      if (known && known.el === el) { known.answeredAt = Date.now(); return; }
+      // A new document in an <iframe> that had one: the old one is gone.
+      for (const [t, c] of childFrames) if (c.el === el && t !== d.token) dropChildFrame(t);
+      const arrived = loadingFrames.delete(el);
+      if (arrived) syncFrameShields();
+      childFrames.set(d.token, { el, win: e.source, sent: "", answeredAt: Date.now() });
+      frameResizeObs?.observe(el);
+      pushFrameGeo();
+      // The real page is in: a flash of the edge says the pointer can go in now.
+      if (arrived) flashSeam(el);
+      // A frame that answers late may be under the pointer already.
+      if (hoveredElement === el) idleHover();
+    } else if (d.kind === "who" && IN_FRAME && e.source === window.parent) {
+      window.parent.postMessage({ __pnt: 1, kind: "hello", token: FRAME_TOKEN, blank: location.href === "about:blank" }, "*");
+    } else if (d.kind === "bye") {
+      const c = childFrames.get(d.token);
+      if (c && c.win === e.source) childFrames.delete(d.token);
+    } else if (d.kind === "geo" && IN_FRAME && e.source === window.parent) {
+      setFrameGeo(d.geo);
+    } else if (d.kind === "select-frame") {
+      const c = childFrames.get(d.token);
+      if (c && c.win === e.source && c.el.isConnected) selectElement(c.el);
+    }
+  }
+
+  // A short, readable locator for an <iframe>: its title when that names it
+  // alone, else the same selector Copy Code would write.
+  function frameSelector(el) {
+    const tag = el.tagName.toLowerCase();
+    const title = el.getAttribute("title");
+    if (title) {
+      const sel = `${tag}${cssAttrSelector("title", title)}`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch { /* odd title */ }
+    }
+    return buildSelector(el);
+  }
+
+  function pushFrameGeo() {
+    if (!probeActive || !childFrames.size) return;
+    if (IN_FRAME && !frameGeo) return; // nothing to pass on yet
+    const base = IN_FRAME ? frameGeo : {
+      x: 0,
+      y: 0,
+      topW: document.documentElement.clientWidth,
+      topH: document.documentElement.clientHeight,
+      topInnerW: window.innerWidth,
+      clip: { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: document.documentElement.clientHeight },
+      path: [],
+      topHost: location.host,
+      topUrl: location.href,
+      s: 1,
+      tokens: [],
+    };
+    const s0 = base.s || 1;
+    for (const [token, c] of childFrames) {
+      if (!c.el.isConnected) { dropChildFrame(token); continue; }
+      const r = c.el.getBoundingClientRect();
+      const cs = getComputedStyle(c.el);
+      // The page around may draw the <iframe> scaled (a transform, zoom):
+      // the frame's CSS pixel is then this many of the tab's (Break B4a).
+      const local = c.el.offsetWidth ? r.width / c.el.offsetWidth : 1;
+      const s = s0 * (local > 0 && isFinite(local) ? local : 1);
+      const padL = parseFloat(cs.paddingLeft) || 0, padT = parseFloat(cs.paddingTop) || 0;
+      const x = base.x + s0 * r.left + s * (c.el.clientLeft + padL);
+      const y = base.y + s0 * r.top + s * (c.el.clientTop + padT);
+      const w = c.el.clientWidth - padL - (parseFloat(cs.paddingRight) || 0);
+      const h = c.el.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0);
+      // What of the frame shows in the tab, in the tab's coordinates.
+      const clip = {
+        left: Math.max(base.clip.left, x),
+        top: Math.max(base.clip.top, y),
+        right: Math.min(base.clip.right, x + w * s),
+        bottom: Math.min(base.clip.bottom, y + h * s),
+      };
+      const geo = {
+        x, y, s,
+        topW: base.topW, topH: base.topH, topInnerW: base.topInnerW,
+        clip,
+        path: base.path.concat({ sel: frameSelector(c.el), src: c.el.src || "", host: location.host }),
+        tokens: (base.tokens || []).concat(token),
+        topHost: base.topHost,
+        topUrl: base.topUrl,
+      };
+      // The top frame moves its copy of this frame's chrome itself, in the
+      // same frame of video as the scroll that moved it (Break B1).
+      if (!IN_FRAME) {
+        const m = mirrors.get(token);
+        if (m) { m.geo = geo; placeMirror(m); }
+      }
+      const json = JSON.stringify(geo);
+      if (json === c.sent) continue;
+      c.sent = json;
+      try { c.win.postMessage({ __pnt: 1, kind: "geo", geo }, "*"); } catch { /* gone */ }
+    }
+  }
+
+  function setFrameGeo(geo) {
+    if (!geo || typeof geo.x !== "number" || typeof geo.y !== "number") return;
+    const first = !frameGeo;
+    frameGeo = geo;
+    if (first) document.documentElement.classList.add("pnt-mirrored");
+    pushFrameGeo();
+    // The chrome is laid out against the tab, which just moved relative to us.
+    onViewportChange();
+    queueMirror(first ? MIRROR_ROOTS : []);
+  }
+
+  // The box the chrome is laid out in: the whole tab, in this frame's
+  // coordinates. `ox`/`oy` take a rect from here to the tab and back.
+  function chromeViewport() {
+    if (IN_FRAME && frameGeo) {
+      return { ox: frameGeo.x, oy: frameGeo.y, s: frameGeo.s || 1, w: frameGeo.topW, h: frameGeo.topH };
+    }
+    return { ox: 0, oy: 0, s: 1, w: document.documentElement.clientWidth, h: document.documentElement.clientHeight };
+  }
+
+  // A child <iframe> whose Pointee answered: the pointer goes through it.
+  function isLiveFrame(el) {
+    if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) return false;
+    for (const c of childFrames.values()) if (c.el === el) return true;
+    return false;
+  }
+
+  // An <iframe> Pointee cannot get into (idea 11). Before the frame has had its
+  // chance to answer it is just an element; after, it is locked.
+  function isLockedFrame(el) {
+    if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME" && el.tagName !== "EMBED" && el.tagName !== "OBJECT")) return false;
+    if (isLiveFrame(el) || loadingFrames.has(el)) return false;
+    if (!frameEnsureAsked.has(el)) {
+      frameEnsureAsked.add(el);
+      chrome.runtime.sendMessage({ type: "PNT_ENSURE_FRAMES" }).catch(() => {});
+    }
+    return Date.now() - frameActivatedAt > FRAME_ANSWER_MS;
+  }
+
+  function lockedFrameReason(el) {
+    const src = (el.getAttribute("src") || el.getAttribute("data") || "").trim();
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type.includes("pdf") || /\.pdf(\?|#|$)/i.test(src)) return "Chrome's PDF viewer";
+    if (/^(chrome|chrome-extension|edge|about):/i.test(src) && !/^about:blank/i.test(src)) return "A browser page";
+    const sandbox = el.getAttribute("sandbox");
+    if (sandbox !== null && !/allow-scripts/.test(sandbox)) return "A sandboxed frame";
+    return "Chrome keeps extensions out of it";
+  }
+
+  // The pointer over an <iframe> belongs to the frame's document, so this
+  // document hears nothing past the <iframe>'s edge. A frame Pointee runs in
+  // takes the pointer over from there; a locked one would swallow it. So every
+  // locked frame gets a shield of ours laid over it while Point Mode is on, and
+  // the shield stands for the frame: hovering it hovers the <iframe>, clicking
+  // it selects it.
+  const frameShields = new Map(); // frame element -> shield
+  const shieldFrames = new WeakMap(); // shield -> frame element
+  let shieldSeq = 0;
+
+  function syncFrameShields() {
+    if (!probeActive) return;
+    const seen = new Set();
+    for (const el of document.querySelectorAll("iframe, frame, embed, object")) {
+      const r = el.getBoundingClientRect();
+      const loading = loadingFrames.has(el);
+      if (r.width < 1 || r.height < 1 || !(loading || isLockedFrame(el))) continue;
+      seen.add(el);
+      let shield = frameShields.get(el);
+      if (!shield) {
+        shield = document.createElement("div");
+        shield.id = "pnt-frame-shield-" + ++shieldSeq;
+        shield.className = "pnt-frame-shield";
+        shieldFrames.set(shield, el);
+        frameShields.set(el, shield);
+        document.documentElement.appendChild(shield);
+      }
+      shield.classList.toggle("pnt-frame-loading", loading);
+      shield.style.top = r.top + "px";
+      shield.style.left = r.left + "px";
+      shield.style.width = r.width + "px";
+      shield.style.height = r.height + "px";
+    }
+    for (const [el, shield] of frameShields) {
+      if (!seen.has(el)) { shield.remove(); frameShields.delete(el); }
+    }
+  }
+
+  function removeFrameShields() {
+    for (const shield of frameShields.values()) shield.remove();
+    frameShields.clear();
+  }
+
+  // What a hit on our own node stands for on the page: a shield, its frame.
+  function shieldTarget(node) {
+    return node && shieldFrames.get(node);
+  }
+
+  // Select Parent from a frame's <body>, or the frame crumb: the selection
+  // steps out to the <iframe> in the document around this one.
+  function selectFrameInParent() {
+    if (!IN_FRAME) return;
+    try { window.parent.postMessage({ __pnt: 1, kind: "select-frame", token: FRAME_TOKEN }, "*"); } catch { /* gone */ }
+  }
+
+  // ----- The mirror: the frame's side -----
+  let mirrorObs = null;
+  let mirrorRaf = 0;
+  const mirrorDirty = new Set();
+
+  function startMirror() {
+    if (mirrorObs) return;
+    mirrorObs = new MutationObserver(onMirrorMutations);
+    mirrorObs.observe(document.documentElement, { childList: true, attributes: true, attributeFilter: ["class", "data-pnt-theme"] });
+    for (const id of MIRROR_ROOTS) observeMirrorRoot(document.getElementById(id));
+  }
+
+  function stopMirror() {
+    mirrorObs?.disconnect();
+    mirrorObs = null;
+    mirrorRaf = 0;
+    mirrorDirty.clear();
+    busSend({ to: "top", kind: "mirror-off" });
+  }
+
+  function observeMirrorRoot(el) {
+    if (el && mirrorObs) mirrorObs.observe(el, { subtree: true, childList: true, attributes: true, characterData: true });
+  }
+
+  function mirrorRootOf(node) {
+    for (let n = node; n && n !== document.documentElement; n = n.parentNode) {
+      if (n.id && MIRROR_ROOT_SET.has(n.id)) return n.id;
+    }
+    return null;
+  }
+
+  function onMirrorMutations(records) {
+    const touched = [];
+    for (const r of records) {
+      if (r.target === document.documentElement) {
+        if (r.type === "attributes") touched.push("");
+        for (const n of r.addedNodes) if (n.id && MIRROR_ROOT_SET.has(n.id)) { observeMirrorRoot(n); touched.push(n.id); }
+        for (const n of r.removedNodes) if (n.id && MIRROR_ROOT_SET.has(n.id)) touched.push(n.id);
+        continue;
+      }
+      const id = mirrorRootOf(r.target);
+      if (id) touched.push(id);
+    }
+    if (touched.length) queueMirror(touched);
+  }
+
+  function queueMirror(ids) {
+    for (const id of ids) mirrorDirty.add(id);
+    if (!frameGeo || mirrorRaf) return;
+    // Sent at the end of the task that changed the chrome, not on this frame's
+    // next animation frame: a page busy animating can hold that back for
+    // seconds, and the copy would show a state the frame has left (Break E5,
+    // and the same lag for Alt and the Map/Layers switch). One task's changes
+    // still go as one message.
+    const ticket = ++mirrorRaf;
+    queueMicrotask(() => {
+      if (mirrorRaf !== ticket) return;
+      mirrorRaf = 0;
+      flushMirror(false);
+    });
+  }
+
+  // `ack` waits until the top frame has painted the copy — the capture needs
+  // the mirror hidden before it grabs the tab.
+  function flushMirror(ack) {
+    if (!IN_FRAME || !frameGeo) return Promise.resolve();
+    mirrorRaf = 0;
+    const roots = {};
+    for (const id of mirrorDirty) {
+      if (!id) continue;
+      const el = document.getElementById(id);
+      roots[id] = el && el.isConnected ? el.outerHTML : null;
+    }
+    mirrorDirty.clear();
+    const html = document.documentElement;
+    const cls = [...html.classList].filter((c) => c.startsWith("pnt-") && c !== "pnt-mirrored").join(" ");
+    return busSend({
+      to: "top",
+      kind: "mirror",
+      ack,
+      x: frameGeo.x,
+      y: frameGeo.y,
+      s: frameGeo.s || 1,
+      chain: frameGeo.tokens || [],
+      // The frame's viewport: the copy's fixed boxes size against it, so a
+      // card shrinks to fit exactly as the original did.
+      w: document.documentElement.clientWidth,
+      h: document.documentElement.clientHeight,
+      cls,
+      theme: html.dataset.pntTheme || "",
+      roots,
+    });
+  }
+
+  // A click (or a hover) on the top frame's copy, played back on the original.
+  function playMirrorEvent(msg) {
+    if (!IN_FRAME || !Array.isArray(msg.path) || !msg.path.length) return;
+    let node = document.getElementById(msg.path[0]);
+    if (!node || !MIRROR_ROOT_SET.has(node.id)) return;
+    for (const i of msg.path.slice(1)) {
+      node = node && node.children[i];
+    }
+    if (!node) return;
+    const init = { bubbles: true, cancelable: true, composed: true, view: window };
+    if (msg.event === "click") {
+      node.dispatchEvent(new MouseEvent("click", init));
+    } else if (msg.event === "pointerover" || msg.event === "pointerout") {
+      node.dispatchEvent(new PointerEvent(msg.event, init));
+      node.dispatchEvent(new PointerEvent(msg.event === "pointerover" ? "pointerenter" : "pointerleave", { ...init, bubbles: false }));
+    }
+  }
+
+  // ----- The mirror: the top frame's side -----
+  const mirrors = new Map();
+  let mirrorSheet = null;
+
+  function loadMirrorSheet() {
+    if (!mirrorSheet) {
+      mirrorSheet = (async () => {
+        const text = async (path) => {
+          const res = await fetch(extensionURL(path));
+          if (!res.ok) throw new Error(path + " " + res.status);
+          return res.text();
+        };
+        const [tokens, css] = await Promise.all([text("tokens.css"), text("content.css")]);
+        const scoped = tokens
+          .replace(/@font-face\s*\{[^}]*\}/g, "")
+          .replace(/:root\b/g, ".pnt-mirror-root")
+          .replace(/\[data-pnt-theme="([^"]+)"\]/g, '.pnt-mirror-root[data-pnt-theme="$1"]');
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(scoped + "\n" + css.replace(/\bhtml\./g, ".pnt-mirror-root."));
+        return sheet;
+      })();
+      mirrorSheet.catch(() => { mirrorSheet = null; });
+    }
+    return mirrorSheet;
+  }
+
+  // The host is sealed against the page (idea 21): an element name no page
+  // styles, every property that could hide or move it set inline with
+  // !important (which beats any stylesheet's !important), a closed shadow
+  // root, and the top layer, above anything the page can stack.
+  const MIRROR_HOST_STYLE = {
+    display: "block", visibility: "visible", opacity: "1", position: "fixed",
+    inset: "0 auto auto 0", top: "0", left: "0", width: "0", height: "0",
+    margin: "0", padding: "0", border: "0", background: "transparent",
+    overflow: "visible", transform: "none", translate: "none", scale: "none",
+    rotate: "none", filter: "none", "clip-path": "none", mask: "none",
+    contain: "none", zoom: "1", "pointer-events": "none",
+    "z-index": "2147483646", "mix-blend-mode": "normal",
+  };
+
+  // `extra` overrides one property or more, sealed the same way.
+  function sealMirrorHost(host, extra) {
+    const all = { ...MIRROR_HOST_STYLE, ...(extra || {}) };
+    host.style.cssText = Object.entries(all).map(([k, v]) => `${k}:${v} !important`).join(";");
+  }
+
+  function mirrorFor(token) {
+    let m = mirrors.get(token);
+    if (m) return m;
+    const host = document.createElement("pnt-mirror");
+    host.id = "pnt-mirror";
+    host.dataset.token = token;
+    sealMirrorHost(host);
+    const shadow = host.attachShadow({ mode: "closed" });
+    const wrap = document.createElement("div");
+    wrap.className = "pnt-mirror-root";
+    // Two layers: the outline follows the frame's scale with the element; the
+    // card, toolbar, tip and toast are laid out against the tab at full size.
+    const scaled = document.createElement("div");
+    const flat = document.createElement("div");
+    scaled.className = "pnt-mirror-group";
+    flat.className = "pnt-mirror-group";
+    wrap.append(scaled, flat);
+    shadow.appendChild(wrap);
+    m = { host, shadow, wrap, scaled, flat, geo: null, msg: null, down: null, upAt: 0, shown: true };
+    for (const type of ["click", "pointerover", "pointerout", "pointerdown", "pointerup"]) {
+      shadow.addEventListener(type, (e) => onMirrorPointer(token, m, e), true);
+    }
+    document.documentElement.appendChild(host);
+    try {
+      host.popover = "manual";
+      host.showPopover();
+    } catch { /* no top layer: the inline z-index stands */ }
+    mirrors.set(token, m);
+    return m;
+  }
+
+  // Where the copy sits: the top frame's own measure of the <iframe> when the
+  // frame is one of its own (current to this scroll), else what the frame said.
+  function placeMirror(m) {
+    const g = m.geo || m.msg;
+    if (!g) return;
+    const s = g.s || 1;
+    const w = m.msg && m.msg.w ? m.msg.w + "px" : "0";
+    const h = m.msg && m.msg.h ? m.msg.h + "px" : "0";
+    const base = `position:absolute;left:0;top:0;width:${w};height:${h};transform-origin:0 0;`;
+    m.scaled.style.cssText = base + `transform:translate(${g.x}px, ${g.y}px) scale(${s})`;
+    m.flat.style.cssText = base + `transform:translate(${g.x}px, ${g.y}px)`;
+  }
+
+  // The studio opens over the tab; a frame's chrome must not sit on top of it.
+  function syncMirrorsShown() {
+    for (const m of mirrors.values()) {
+      const shown = !studioEl;
+      if (m.shown !== shown) { m.shown = shown; sealMirrorHost(m.host, shown ? null : { display: "none" }); }
+    }
+  }
+
+  function removeMirror(token, fade) {
+    const m = mirrors.get(token);
+    if (!m) return;
+    mirrors.delete(token);
+    if (!fade) { m.host.remove(); return; }
+    // A document that went away takes its chrome with it, quickly (idea 14).
+    sealMirrorHost(m.host, { transition: "opacity 120ms ease-out" });
+    requestAnimationFrame(() => sealMirrorHost(m.host, { transition: "opacity 120ms ease-out", opacity: "0" }));
+    setTimeout(() => m.host.remove(), 160);
+  }
+
+  async function applyMirror(msg) {
+    if (!probeActive) return;
+    const sheet = await loadMirrorSheet();
+    const m = mirrorFor(msg.from);
+    if (m.shadow.adoptedStyleSheets[0] !== sheet) m.shadow.adoptedStyleSheets = [sheet];
+    m.msg = { x: msg.x, y: msg.y, s: msg.s || 1, w: msg.w, h: msg.h };
+    if (Array.isArray(msg.chain)) m.chain = msg.chain;
+    // A frame of this document: its <iframe> is measured here, now.
+    if (!m.geo && childFrames.has(msg.from)) pushFrameGeo();
+    placeMirror(m);
+    m.wrap.className = "pnt-mirror-root " + (msg.cls || "");
+    if (msg.theme) m.wrap.dataset.pntTheme = msg.theme;
+    for (const [id, html] of Object.entries(msg.roots || {})) {
+      if (!MIRROR_ROOT_SET.has(id)) continue;
+      const group = id === "pnt-overlay-container" ? m.scaled : m.flat;
+      const live = [...group.children].find((c) => c.id === id);
+      if (html == null) { live?.remove(); continue; }
+      const next = parseMirrorRoot(html, id);
+      if (!next) continue;
+      if (live) morphNode(live, next);
+      else group.appendChild(next);
+    }
+    syncMirrorsShown();
+    if (msg.ack) await waitFrames();
+  }
+
+  // The frame's chrome carries copies of the page (the inspector's Layers
+  // picture), and the page is not to be trusted in the top frame's document:
+  // nothing that runs, loads a document or navigates survives.
+  function parseMirrorRoot(html, id) {
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    const root = t.content.firstElementChild;
+    if (!root || root.id !== id) return null;
+    for (const n of root.querySelectorAll("script, iframe, frame, object, embed, link, meta, base, form, portal")) n.remove();
+    // An element carrying a handler or a script URL is dropped whole: it can
+    // only have come from the page, and the picture loses a detail at most.
+    const unsafe = (n) => [...n.attributes].some((a) => {
+      const name = a.name.toLowerCase();
+      return name.startsWith("on") || name === "srcdoc" || name === "formaction" ||
+        ((name === "href" || name === "src" || name === "xlink:href" || name === "action") && /^\s*(javascript|data:text\/html)/i.test(a.value));
+    });
+    if (unsafe(root)) return null;
+    for (const n of [...root.querySelectorAll("*")]) if (root.contains(n) && unsafe(n)) n.remove();
+    return document.importNode(root, true);
+  }
+
+  // Patch in place where the shape is unchanged, so the copy's transitions run
+  // the way the original's do. Only style and class are patched — they are
+  // what moves and what switches state; a node whose other attributes changed
+  // is swapped whole.
+  function morphNode(a, b) {
+    if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) { a.replaceWith(b); return; }
+    if (a.nodeType !== 1) {
+      if (a.textContent !== b.textContent) a.replaceWith(b);
+      return;
+    }
+    const rest = (n) => [...n.attributes]
+      .filter((x) => x.name !== "style" && x.name !== "class")
+      .map((x) => x.name + "=" + x.value).join("\n");
+    if (rest(a) !== rest(b)) { a.replaceWith(b); return; }
+    if (a.style.cssText !== b.style.cssText) a.style.cssText = b.style.cssText;
+    const cls = b.getAttribute("class") || "";
+    if ((a.getAttribute("class") || "") !== cls) a.classList.value = cls;
+    const ac = [...a.childNodes], bc = [...b.childNodes];
+    if (ac.length !== bc.length) { a.replaceChildren(...bc); return; }
+    for (let i = 0; i < ac.length; i++) morphNode(ac[i], bc[i]);
+  }
+
+  // The path from a mirror root down to a node, by child index.
+  function mirrorPath(m, target) {
+    if (!(target instanceof Element)) return null;
+    const path = [];
+    let n = target;
+    while (n && !(n.parentElement && n.parentElement.classList.contains("pnt-mirror-group"))) {
+      const p = n.parentElement;
+      if (!p || p === m.wrap) return null;
+      path.unshift([...p.children].indexOf(n));
+      n = p;
+    }
+    if (!n || !MIRROR_ROOT_SET.has(n.id)) return null;
+    path.unshift(n.id);
+    return path;
+  }
+
+  function sendMirrorEvent(token, event, path) {
+    const frameId = frameIds.get(token);
+    if (frameId === undefined || !path) return;
+    busSend({ to: frameId, kind: "mirror-event", event, path });
+  }
+
+  // A press on the copy is one click, wherever the release lands: hovering a
+  // swatch makes the frame redraw its card, so the node pressed may be gone by
+  // the release and the browser would send no click at all (Break E4). The
+  // click goes back to the frame from the release, and never further: the page
+  // under the copy hears nothing.
+  function onMirrorPointer(token, m, e) {
+    const target = e.composedPath()[0];
+    if (e.type === "pointerdown") {
+      m.down = mirrorPath(m, target);
+      if (m.down) e.stopPropagation();
+      return;
+    }
+    if (e.type === "pointerup") {
+      const path = m.down;
+      m.down = null;
+      if (!path) return;
+      e.stopPropagation();
+      m.upAt = performance.now();
+      // A colour answers here, in the frame the click was in: the copy needs
+      // no round trip and no permission the frame may lack (idea 34).
+      const swatch = target instanceof Element && target.closest("[data-pnt-copy]");
+      if (swatch) topWriteText(swatch.dataset.pntCopy);
+      sendMirrorEvent(token, "click", path);
+      return;
+    }
+    if (e.type === "click") {
+      e.preventDefault();
+      e.stopPropagation();
+      // A click with no press before it (the keyboard) still goes through.
+      if (performance.now() - m.upAt > 400) sendMirrorEvent(token, "click", mirrorPath(m, target));
+      return;
+    }
+    // Hover: only crossings between elements, as the original would see them.
+    if (e.relatedTarget && target instanceof Element && target.contains(e.relatedTarget)) return;
+    sendMirrorEvent(token, e.type, mirrorPath(m, target));
+  }
+
+  // ----- Holding the tab still while a frame captures (idea 43) -----
+  // The top frame's scroll would move the frame under a capture cropped from
+  // the whole tab. While a frame captures, the top page does not scroll, and
+  // the pointer is told why. Only a reveal the capture asks for moves it.
+  let holdState = null;
+
+  function holdTopScroll(on) {
+    if (on && !holdState) {
+      const block = (e) => {
+        if (holdState.revealing) return;
+        e.preventDefault();
+        sayHold(e);
+      };
+      const keys = (e) => {
+        if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown|ArrowLeft|ArrowRight| )$/.test(e.key) && !e.metaKey && !e.ctrlKey) block(e);
+      };
+      const back = () => {
+        if (holdState.revealing) return;
+        if (scrollX !== holdState.x || scrollY !== holdState.y) window.scrollTo({ left: holdState.x, top: holdState.y, behavior: "instant" });
+      };
+      holdState = { x: scrollX, y: scrollY, x0: scrollX, y0: scrollY, block, keys, back, revealing: false, tip: null, tipTimer: 0 };
+      window.addEventListener("wheel", block, { capture: true, passive: false });
+      window.addEventListener("touchmove", block, { capture: true, passive: false });
+      window.addEventListener("keydown", keys, true);
+      window.addEventListener("scroll", back, true);
+    } else if (!on && holdState) {
+      const h = holdState;
+      holdState = null;
+      window.removeEventListener("wheel", h.block, { capture: true });
+      window.removeEventListener("touchmove", h.block, { capture: true });
+      window.removeEventListener("keydown", h.keys, true);
+      window.removeEventListener("scroll", h.back, true);
+      clearTimeout(h.tipTimer);
+      h.tip?.remove();
+      // A reveal moved the page for the capture; it goes back where it was.
+      if (scrollX !== h.x0 || scrollY !== h.y0) window.scrollTo({ left: h.x0, top: h.y0, behavior: "instant" });
+      pushFrameGeo();
+    }
+  }
+
+  function sayHold(e) {
+    const h = holdState;
+    if (!h) return;
+    if (!h.tip) {
+      h.tip = document.createElement("div");
+      h.tip.id = "pnt-hold-tip";
+      h.tip.textContent = "Hold on — capturing";
+      document.documentElement.appendChild(h.tip);
+    }
+    const x = typeof e.clientX === "number" ? e.clientX : innerWidth / 2;
+    const y = typeof e.clientY === "number" ? e.clientY : innerHeight / 2;
+    h.tip.style.left = x + 14 + "px";
+    h.tip.style.top = y + 14 + "px";
+    h.tip.classList.add("pnt-hold-on");
+    clearTimeout(h.tipTimer);
+    h.tipTimer = setTimeout(() => h.tip && h.tip.classList.remove("pnt-hold-on"), 900);
+  }
+
+  // A capture in a frame needs a part of the frame the tab does not show:
+  // the top page scrolls to bring it in (idea 41). `rect` is in the tab's
+  // coordinates.
+  async function revealTabRect(rect) {
+    if (!probeActive || !rect) return { ok: false };
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    const need = (lo, hi, size) => (lo < 0 ? lo : hi > size ? Math.min(hi - size, lo) : 0);
+    const dx = need(rect.left, rect.right, vw), dy = need(rect.top, rect.bottom, vh);
+    if (!dx && !dy) return { ok: true, dx: 0, dy: 0 };
+    if (holdState) holdState.revealing = true;
+    const bx = scrollX, by = scrollY;
+    window.scrollBy({ left: dx, top: dy, behavior: "instant" });
+    if (holdState) { holdState.x = scrollX; holdState.y = scrollY; }
+    pushFrameGeo();
+    await waitFrames();
+    if (holdState) holdState.revealing = false;
+    return { ok: true, dx: scrollX - bx, dy: scrollY - by };
+  }
+
+  // ----- The clipboard -----
+  // A frame rarely may write the clipboard itself (a cross-origin iframe needs
+  // the page's permission, and the click that asked was on the top frame's
+  // copy of the toolbar), so a frame that is refused hands the write to the
+  // top frame.
+  async function clipboardWriteText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (err) {
+      if (!IN_FRAME) throw err;
+    }
+    const res = await busSend({ to: "top", kind: "clip-text", text });
+    if (!res || !res.ok) throw new Error((res && res.error) || "The clipboard is not available here");
+  }
+
+  async function topWriteText(text) {
+    try {
+      await navigator.clipboard.writeText(String(text));
+      return { ok: true };
+    } catch (err) {
+      // The extension's clipboardWrite permission covers the old command, which
+      // needs neither focus nor a fresh click.
+      const ta = document.createElement("textarea");
+      ta.value = String(text);
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+      document.documentElement.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+      return ok ? { ok: true } : { ok: false, error: String((err && err.message) || err) };
+    }
+  }
+
+  async function topWriteImage(dataUrl, name, fallback) {
+    try {
+      const blob = dataUrlToBlob(dataUrl);
+      const ok = await writeImageToClipboard(blob, name, { fallback: Boolean(fallback) });
+      return { ok };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+
+  // ----- The studio -----
+  // A shot from a frame opens in the top frame's studio, over the whole tab.
+  async function sendStudioToTop(shot, init) {
+    const dataUrl = shot.src.toDataURL("image/png");
+    await busSend({ to: "top", kind: "studio", dataUrl, meta: shot.meta, init });
+  }
+
+  async function openStudioFromFrame(msg) {
+    if (!probeActive || typeof msg.dataUrl !== "string") return;
+    try {
+      const bmp = await createImageBitmap(dataUrlToBlob(msg.dataUrl));
+      const canvas = document.createElement("canvas");
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      canvas.getContext("2d").drawImage(bmp, 0, 0);
+      bmp.close();
+      openShotStudio({ src: canvas, meta: msg.meta || {} }, msg.init || {});
+    } catch (err) {
+      showToast("The studio could not open: " + err.message, true);
+    }
+  }
+
+  // Where a frame's element lives, for people: the tab's host, then each
+  // <iframe> on the way down.
+  function framePathText(sep = " › ") {
+    if (!IN_FRAME || !frameGeo) return "";
+    return [frameGeo.topHost, ...frameGeo.path.map((p) => p.sel)].join(sep);
+  }
 
   // ===== Activation / Deactivation =====
   function activate() {
@@ -509,7 +1610,9 @@
     applyTheme();
     document.documentElement.classList.add("pnt-point-active");
     createOverlay();
-    createSettingsButton();
+    // One gear per tab, in the top frame's corner.
+    if (!IN_FRAME) createSettingsButton();
+    startFrames();
     document.addEventListener("mousemove", onMouseMove, true);
     document.addEventListener("click", onClick, true);
     document.addEventListener("keydown", onKeyDown, true);
@@ -522,8 +1625,11 @@
   }
 
   function deactivate() {
+    // A capture still running ends here, and writes nothing (Break C2).
+    if (shotRun) stopShot();
     probeActive = false;
     clearMorph();
+    stopFrames();
 
     // Through deselectElement rather than nulling selectedElement here: that is
     // the one place carrying the invariant that ending a selection also ends
@@ -563,6 +1669,7 @@
       viewportRafId = null;
     }
     removeOverlay();
+    removeFrameShields();
     removeToolbar();
     removeSettingsButton();
     removeToast();
@@ -821,6 +1928,9 @@
   // markup — used while tracking the viewport, where rewriting innerHTML every
   // frame would restart the breadcrumb marquee and churn layout for nothing.
   function updateOverlay(el, options) {
+    wakeHover();
+    // A locked <iframe> (idea 11) shows as hatched, and says why in the card.
+    overlayContainer?.classList.toggle("pnt-frame-locked", isLockedFrame(el));
     const rect = el.getBoundingClientRect();
     const style = getComputedStyle(el);
 
@@ -1062,8 +2172,12 @@
 
     const instant = !!(options && options.instant);
     const toolbarInstant = instant || !!(options && options.newToolbar);
-    const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
+    // In a frame the chrome is drawn over the whole tab (the mirror), so it is
+    // laid out against the tab: the element's rect goes out to the tab's
+    // coordinates and the placements come back.
+    const V = chromeViewport();
+    const vw = V.w;
+    const vh = V.h;
 
     // Measure at natural size. The label has to be shown to be measurable — a
     // pass that hid it must not leave it unmeasurable, or it could never come
@@ -1073,6 +2187,15 @@
     labelEl.style.maxHeight = "";
     labelEl.style.overflow = "";
     hideTip(); // it named a button that is about to move
+    // In a frame the card is drawn over the whole tab, often outside the
+    // frame's own viewport, where a fixed box would shrink to the sliver of
+    // room left and wrap. It is measured at its own natural width — which no
+    // position changes, even one still gliding — capped by its max-width, and
+    // the width pinned, so it is as wide as on any page (Break D3b).
+    if (IN_FRAME && frameGeo && !labelEl.classList.contains("pnt-insp-live")) {
+      labelEl.style.width = "max-content";
+      labelEl.style.width = Math.ceil(labelEl.getBoundingClientRect().width) + "px";
+    }
 
     // The inspector's table scrolls; its name and its picture never do, so
     // the taller of the two is the least it may shrink to.
@@ -1093,7 +2216,20 @@
       ? { w: toolbarEl.offsetWidth, h: toolbarEl.offsetHeight }
       : null;
 
-    const layout = computeChromeLayout(el.getBoundingClientRect(), label, toolbar, vw, vh, { side: true });
+    const er = el.getBoundingClientRect();
+    const moved = V.ox || V.oy || V.s !== 1;
+    // A scaled frame (idea 25): the element is where the tab shows it.
+    const layout = computeChromeLayout(
+      moved
+        ? { left: er.left * V.s + V.ox, right: er.right * V.s + V.ox, top: er.top * V.s + V.oy, bottom: er.bottom * V.s + V.oy, width: er.width * V.s, height: er.height * V.s }
+        : er,
+      label, toolbar, vw, vh, { side: true });
+    if (moved) {
+      layout.label.top -= V.oy;
+      layout.label.left -= V.ox;
+      layout.toolbar.top -= V.oy;
+      layout.toolbar.left -= V.ox;
+    }
 
     if (instant) labelEl.classList.add("pnt-no-transition");
     if (toolbarInstant && toolbarEl) toolbarEl.classList.add("pnt-no-transition");
@@ -1111,7 +2247,10 @@
       labelEl.classList.toggle("pnt-insp-capped", layout.label.h < label.h);
     }
 
-    if (toolbarEl) {
+    // While a capture runs the toolbar stays put: the stitch scrolls the
+    // element away and back, and a toolbar chasing it would leave the next
+    // click on the page instead of on Stop (idea 36).
+    if (toolbarEl && !(shotRun && toolbarEl.style.top)) {
       toolbarEl.style.top = layout.toolbar.top + "px";
       toolbarEl.style.left = layout.toolbar.left + "px";
     }
@@ -1349,7 +2488,13 @@
   // list, grid or layer rows on selection.
   function sheetTable(d) {
     const table = el$("div", "pnt-insp-table pnt-insp-scroll");
-    sheetRow(table, "Size", `<span class="pnt-insp-v">${d.w} × ${d.h}</span>`);
+    // A frame the page draws scaled: its CSS size, then the size on screen
+    // (idea 25).
+    const fs = IN_FRAME && frameGeo ? frameGeo.s || 1 : 1;
+    const onScreen = Math.abs(fs - 1) > 0.01
+      ? `<span class="pnt-insp-k"> · ${Math.round(d.w * fs)} × ${Math.round(d.h * fs)} on screen</span>`
+      : "";
+    sheetRow(table, "Size", `<span class="pnt-insp-v">${d.w} × ${d.h}</span>${onScreen}`);
     sheetRow(table, "Radius", `<span class="pnt-insp-v">${radiusLabel(d.radius)}</span>`);
     sheetRow(table, "Opacity", `<span class="pnt-insp-v">${d.opacity}%</span>`);
     if (d.isText && d.faces.length) sheetRow(table, "Type", facesHtml(d));
@@ -1673,7 +2818,7 @@
   }
 
   function copyColour(c, flashEl) {
-    navigator.clipboard.writeText(c.copy).then(() => flashCopied(flashEl), () => showToast("Couldn't copy the colour", true));
+    clipboardWriteText(c.copy).then(() => flashCopied(flashEl), () => showToast("Couldn't copy the colour", true));
   }
 
   const scaleLabel = (s) => "×" + (s >= 1 ? +s.toFixed(1) : +s.toFixed(2));
@@ -1691,7 +2836,22 @@
     return box;
   }
 
+  // A part of a table (a row, a cell, a row group) lifted out of its table
+  // takes no transform in Chrome: its copy would stay full size and spill out
+  // of the picture, over the sheet. It is scaled through a box of ours.
+  const TABLE_PART = /^(TR|TD|TH|THEAD|TBODY|TFOOT|CAPTION|COLGROUP|COL)$/;
+
   function mountCopy(box, root, scale) {
+    if (TABLE_PART.test(root.tagName) || /^table-/.test(root.style.display)) {
+      const wrap = document.createElement("div");
+      wrap.className = "pnt-insp-tscale";
+      wrap.style.width = parseFloat(box.style.width) / scale + "px";
+      wrap.style.transform = `scale(${scale})`;
+      wrap.style.transformOrigin = "0 0";
+      wrap.appendChild(root);
+      box.appendChild(wrap);
+      return;
+    }
     restyle(root, [["transform", `scale(${scale})`], ["transform-origin", "0 0"]]);
     box.appendChild(root);
   }
@@ -1940,6 +3100,7 @@
           b.addEventListener("pointerleave", () => { lightPage(pageNodes()); say(null); });
           b.addEventListener("focus", () => { enter(); lightPage(nodesOf(c, g.L)); say(c, g.L); });
           b.addEventListener("blur", leave);
+          b.dataset.pntCopy = c.copy;
           b.addEventListener("click", () => {
             say(c, g.L);
             copyColour(c, sect.querySelector(".pnt-insp-rd"));
@@ -1987,6 +3148,7 @@
       b.addEventListener("pointerleave", () => on(null));
       b.addEventListener("focus", () => on(c));
       b.addEventListener("blur", () => on(null));
+      b.dataset.pntCopy = c.copy;
       b.addEventListener("click", () => copyColour(c, b.querySelector(".pnt-insp-hex")));
       chips.appendChild(b);
     }
@@ -2014,6 +3176,7 @@
       b.addEventListener("pointerleave", () => on(null));
       b.addEventListener("focus", () => on(c));
       b.addEventListener("blur", () => on(null));
+      b.dataset.pntCopy = c.copy;
       b.addEventListener("click", () => copyColour(c, sect.querySelector(".pnt-insp-rd")));
       grid.appendChild(b);
     }
@@ -2066,6 +3229,44 @@
     return pane;
   }
 
+  // The way down to a selection inside a frame: the tab's host, the <iframe>
+  // (a click selects it, in the page around this one), then the two nearest
+  // ancestors here, each a click.
+  function frameCrumb(el) {
+    const row = el$("div", "pnt-crumb");
+    const sep = () => row.appendChild(el$("span", "pnt-crumb-sep", "›"));
+    const step = (text, title, run) => {
+      const b = el$("button", "");
+      b.type = "button";
+      b.textContent = text;
+      b.title = title;
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        run();
+      });
+      row.appendChild(b);
+    };
+    row.appendChild(el$("span", "pnt-crumb-host", escapeHtml(frameGeo.topHost || "")));
+    frameGeo.path.forEach((p, i) => {
+      sep();
+      if (i === frameGeo.path.length - 1) step(p.sel, "Select the frame", selectFrameInParent);
+      else row.appendChild(el$("span", "pnt-crumb-far", escapeHtml(p.sel)));
+    });
+    row.appendChild(el$("span", "pnt-crumb-hop", ICONS.caret));
+    const chain = [];
+    let a = getSelectableParent(el);
+    while (a && chain.length < 2) { chain.unshift(a); a = getSelectableParent(a); }
+    if (a) row.appendChild(el$("span", "pnt-crumb-sep", "…"));
+    chain.forEach((node, i) => {
+      if (i) sep();
+      step(briefName(node), "Select " + briefName(node), () => selectElement(node));
+    });
+    // The selection itself is the name line right under the crumb.
+    if (chain.length) sep();
+    return row;
+  }
+
   // The card is as wide as its content, never past maxWidth. It is fixed, so
   // near the viewport's right edge it would otherwise shrink to the room left
   // and wrap; the width is pinned before it is placed.
@@ -2085,8 +3286,15 @@
     labelEl.style.width = "";
     labelEl.textContent = "";
     const sheet = el$("div", "pnt-insp-sheet");
+    // A selection inside a frame says where it is, and every step of the way
+    // there is a click (idea 9).
+    if (selected && IN_FRAME && frameGeo) sheet.appendChild(frameCrumb(el));
     sheet.appendChild(el$("div", "pnt-label-head", identityHtml(d)));
     const table = sheetTable(d);
+    if (isLockedFrame(el)) {
+      table.prepend(el$("div", "pnt-insp-locked",
+        `<span class="pnt-insp-ki" aria-hidden="true">${ICONS.lock}</span><span><b>Pointee can't reach inside this frame</b><i>${escapeHtml(lockedFrameReason(el))}</i></span>`));
+    }
     sheet.appendChild(table);
     if (selected) {
       labelEl.append(renderPicture(d, table), sheet);
@@ -6938,7 +8146,7 @@
       return;
     }
     const overwritten = editedElements().filter((el) => staleEdits(el).length > 0).length;
-    navigator.clipboard.writeText(text).then(
+    clipboardWriteText(text).then(
       () => {
         // A tick, not "Copied!": this button is a 20px square beside the
         // panel's title, and the toolbar's word would stretch the header.
@@ -8614,6 +9822,9 @@
     // re-read from every event on purpose: a keyup we never saw (released
     // during Alt+Tab, or over an iframe) can neither strand nor miss the mode.
     if (studioEl) return;
+    // Another frame holds the selection: hover stays dead here too, as it
+    // would anywhere on a page with one selection.
+    if (!selectedElement && selectOwner && selectOwner !== FRAME_TOKEN) return;
     if (selectedElement) {
       if (redlining && !e.altKey) stopRedline();
       else if (!redlining && e.altKey) startRedline();
@@ -8627,8 +9838,17 @@
     }
 
     const target = getTargetElement(e);
-    if (target === hoveredElement) return;
+    // An <iframe> Pointee is running in: the pointer goes through it, and the
+    // frame inside takes the hover.
+    if (isLiveFrame(target)) {
+      pointerInside = false;
+      if (hoveredElement) idleHover();
+      return;
+    }
+    pointerInside = true;
+    if (target === hoveredElement && hoverOwner === FRAME_TOKEN) return;
 
+    claimHover();
     hoveredElement = target;
 
     if (rafId) cancelAnimationFrame(rafId);
@@ -8681,9 +9901,15 @@
     if (rungListEl && rungListEl.contains(e.target)) return;
     if (textEditorEl && textEditorEl.contains(e.target)) return;
     if (studioEl && studioEl.contains(e.target)) return;
+    // A frame's chrome, drawn here: its clicks go back to the frame.
+    if (e.target && e.target.id === "pnt-mirror") return;
 
     e.preventDefault();
     e.stopImmediatePropagation();
+
+    // A capture is running: a stray click must not change what it is of
+    // (idea 36). Stop is on the toolbar, which is ours and handled above.
+    if (shotRun) return;
 
     // The page is inert while editing: no re-selecting, and no Option+click
     // re-anchoring either, since that path runs through selection. Measuring
@@ -8691,13 +9917,27 @@
     if (editing) return;
 
     const target = getTargetElement(e);
-    if (!target) return;
+    if (!target || isLiveFrame(target)) return;
 
+    selectElement(target);
+
+    // Clicking while measuring re-anchors: deselectElement() above ended the
+    // previous redline, so re-enter from the event's own modifier state. The
+    // new selection is also the element under the cursor, so nothing draws
+    // until the pointer moves onto something else.
+    if (e.altKey) startRedline();
+  }
+
+  // Selection from anywhere: a click, a crumb, or a frame stepping out to its
+  // <iframe>. It takes the selection from every other frame.
+  function selectElement(target) {
+    if (!probeActive || !target || editing) return;
     // If already selected, deselect first
     if (selectedElement) {
       deselectElement();
     }
 
+    claimSelection();
     selectedElement = target;
     hoveredElement = target;
     updateOverlay(target);
@@ -8707,12 +9947,13 @@
     }
 
     showToolbar(target);
-
-    // Clicking while measuring re-anchors: deselectElement() above ended the
-    // previous redline, so re-enter from the event's own modifier state. The
-    // new selection is also the element under the cursor, so nothing draws
-    // until the pointer moves onto something else.
-    if (e.altKey) startRedline();
+    // A frame sends its new chrome to the top frame now, not on its next
+    // animation frame: a page busy animating can hold that back for seconds,
+    // and the click would look like it did nothing (Break E5).
+    if (IN_FRAME && frameGeo) {
+      queueMirror(MIRROR_ROOTS);
+      flushMirror(false);
+    }
   }
 
   function onKeyDown(e) {
@@ -8767,26 +10008,35 @@
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();
-      hideTip();
-
-      // Stages out: text editor → picker → editing → selected → probe off.
-      // Each Escape gives back exactly one layer, so nothing is ever lost by
-      // more than a step.
-      if (textEditorEl) {
-        closeTextEditor();
-      } else if (rungListEl) {
-        closeRungList();
-      } else if (editPopoverEl) {
-        closeColorPicker();
-      } else if (editing) {
-        exitEditMode();
-      } else if (selectedElement) {
-        deselectElement();
-      } else {
-        // Notify background to update badge
-        chrome.runtime.sendMessage({ type: "DEACTIVATE" });
-        deactivate();
+      // The selection is in another frame, and the click that put focus here
+      // was on its chrome: the Escape is that frame's.
+      if (!selectedElement && selectOwner && selectOwner !== FRAME_TOKEN && frameIds.has(selectOwner)) {
+        busSend({ to: frameIds.get(selectOwner), kind: "key", key: "Escape" });
+        return;
       }
+      escapeStep();
+    }
+  }
+
+  // Stages out: text editor → picker → editing → selected → probe off.
+  // Each Escape gives back exactly one layer, so nothing is ever lost by
+  // more than a step.
+  function escapeStep() {
+    hideTip();
+    if (textEditorEl) {
+      closeTextEditor();
+    } else if (rungListEl) {
+      closeRungList();
+    } else if (editPopoverEl) {
+      closeColorPicker();
+    } else if (editing) {
+      exitEditMode();
+    } else if (selectedElement) {
+      deselectElement();
+    } else {
+      // Notify background to update badge
+      chrome.runtime.sendMessage({ type: "DEACTIVATE" });
+      deactivate();
     }
   }
 
@@ -8815,6 +10065,8 @@
     // Use elementFromPoint to ignore our overlay
     const el = document.elementFromPoint(e.clientX, e.clientY);
     if (!el) return null;
+    const shielded = shieldTarget(el);
+    if (shielded) return shielded;
     // Skip our own elements — see isOurs, which is the only place the roster
     // of injected roots lives.
     if (isOurs.node(el)) return keep;
@@ -8827,6 +10079,10 @@
     stopRedline(); // every deselection path ends redline — it has no anchor
     const was = selectedElement;
     selectedElement = null;
+    if (was && selectOwner === FRAME_TOKEN) {
+      selectOwner = null;
+      busSend({ to: "all", kind: "owner", what: "release" });
+    }
     if (overlayContainer) {
       overlayContainer.classList.remove("pnt-selected");
     }
@@ -8911,6 +10167,16 @@
     // Its own fixed root; the solver places it under the inspector.
     document.documentElement.appendChild(toolbarEl);
     updateParentButton();
+    // A locked frame can still be copied and shot as a box, but what is in it
+    // cannot be edited from here (idea 11).
+    if (isLockedFrame(el)) {
+      const edit = bar.querySelector('[data-action="edit"]');
+      if (edit) {
+        edit.disabled = true;
+        edit.classList.add("pnt-button-disabled");
+        edit.dataset.tip = "Can't edit inside a locked frame";
+      }
+    }
 
     // Lock widths before placing: the toolbar has to be measured at its final
     // size, or it gets positioned against a width that then changes under it.
@@ -8970,9 +10236,14 @@
     return parent;
   }
 
+  // A frame's <body> has a parent after all: the <iframe> it sits in.
+  function parentIsFrame(el) {
+    return IN_FRAME && Boolean(frameGeo) && Boolean(el) && !getSelectableParent(el);
+  }
+
   function updateParentButton() {
     if (!parentButtonEl) return;
-    const disabled = !getSelectableParent(selectedElement);
+    const disabled = !getSelectableParent(selectedElement) && !parentIsFrame(selectedElement);
     parentButtonEl.disabled = disabled;
     parentButtonEl.classList.toggle("pnt-button-disabled", disabled);
     parentButtonEl.dataset.tip = disabled ? "No parent element to select" : "Select Parent";
@@ -8980,7 +10251,10 @@
 
   function selectParent() {
     const parent = getSelectableParent(selectedElement);
-    if (!parent) return;
+    if (!parent) {
+      if (parentIsFrame(selectedElement)) selectFrameInParent();
+      return;
+    }
 
     selectedElement = parent;
     hoveredElement = parent;
@@ -9649,6 +10923,16 @@
       fields.push({ key, lines: Array.isArray(v) ? v : [v] });
     }
 
+    // An element inside a frame: the agent has to find the <iframe> first
+    // (idea 10). Always written, whatever the settings say, since without it
+    // nothing below can be found from the page the user is looking at.
+    if (IN_FRAME && frameGeo && frameGeo.path.length) {
+      fields.unshift({
+        key: "frame",
+        lines: [frameGeo.path.map((p) => p.sel).join(" >>> "), `on ${frameGeo.topUrl}`],
+      });
+    }
+
     // Found *and* emitted. The rule the fallback below enforces is about the
     // payload the agent reads, not about what this function happened to find.
     return { header: renderCopyHeader(fields), located: Boolean(source || component) };
@@ -9778,9 +11062,32 @@
     return new Blob([bytes], { type: "image/png" });
   }
 
+  // Frame side of idea 41: ask the top page to scroll `r` (this document's
+  // coordinates) into the tab, then wait for this frame's new place.
+  async function revealInTab(r) {
+    if (!IN_FRAME || !frameGeo || !r || !r.width || !r.height) return;
+    const s = frameGeo.s || 1;
+    const rect = {
+      left: frameGeo.x + r.left * s, top: frameGeo.y + r.top * s,
+      right: frameGeo.x + (r.left + r.width) * s, bottom: frameGeo.y + (r.top + r.height) * s,
+    };
+    if (rect.left >= -0.5 && rect.top >= -0.5 && rect.right <= frameGeo.topW + 0.5 && rect.bottom <= frameGeo.topH + 0.5) return;
+    const before = `${frameGeo.x},${frameGeo.y}`;
+    const res = await busSend({ to: "top", kind: "reveal", rect });
+    if (!res || !res.ok || (!res.dx && !res.dy)) return;
+    for (let i = 0; i < 20 && `${frameGeo.x},${frameGeo.y}` === before; i++) await wait(16);
+    await waitFrames();
+  }
+
   async function grabTab() {
     const gap = lastTabGrabAt + CAPTURE_GAP - Date.now();
     if (gap > 0) await wait(gap);
+    // A frame's chrome is drawn by the top frame: it has to be hidden there,
+    // and painted hidden, before the tab is grabbed.
+    if (IN_FRAME && frameGeo) {
+      queueMirror([]);
+      await flushMirror(true);
+    }
     for (let attempt = 0; ; attempt++) {
       lastTabGrabAt = Date.now();
       let res;
@@ -9802,9 +11109,24 @@
 
   // The box the element can be seen through: the viewport, narrowed by every
   // ancestor that clips its overflow. Measured without the scrollbars.
-  function captureClip(el) {
+  // `reach`: in a frame, what the capture can bring into the tab by scrolling
+  // the top page (idea 41) — the frame's viewport, no bigger than the tab —
+  // rather than what the tab shows of it right now.
+  function captureClip(el, reach) {
     const doc = document.documentElement;
     const clip = { left: 0, top: 0, right: doc.clientWidth, bottom: doc.clientHeight };
+    if (reach && IN_FRAME && frameGeo) {
+      const s = frameGeo.s || 1;
+      clip.right = Math.min(clip.right, frameGeo.topW / s);
+      clip.bottom = Math.min(clip.bottom, frameGeo.topH / s);
+    } else if (IN_FRAME && frameGeo && frameGeo.clip) {
+      // In a frame, only what of the frame shows in the tab can be captured.
+      const s = frameGeo.s || 1;
+      clip.left = Math.max(clip.left, (frameGeo.clip.left - frameGeo.x) / s);
+      clip.top = Math.max(clip.top, (frameGeo.clip.top - frameGeo.y) / s);
+      clip.right = Math.min(clip.right, (frameGeo.clip.right - frameGeo.x) / s);
+      clip.bottom = Math.min(clip.bottom, (frameGeo.clip.bottom - frameGeo.y) / s);
+    }
     for (let a = el.parentElement; a && a !== doc && a !== document.body; a = a.parentElement) {
       const cs = getComputedStyle(a);
       if (cs.overflowX === "visible" && cs.overflowY === "visible") continue;
@@ -9894,12 +11216,15 @@
       }
     };
     html.classList.add("pnt-capturing");
+    const framed = IN_FRAME && Boolean(frameGeo);
+    // The top page holds still while a frame captures (idea 43).
+    if (framed) { frameShotHeld = true; busSend({ to: "top", kind: "hold", on: true }); }
     try {
       await waitFrames();
       const first = el.getBoundingClientRect();
       const W = first.width, H = first.height;
       if (W < 1 || H < 1) throw new Error("The element has no size to capture");
-      const view = captureClip(el);
+      const view = captureClip(el, true);
       const vw = view.right - view.left, vh = view.bottom - view.top;
       if (vw < 1 || vh < 1) throw new Error("The element is clipped out of view");
       const nx = Math.max(1, Math.ceil(W / vw - 0.001));
@@ -9922,7 +11247,7 @@
       // under the grab and nothing was drawn.
       const takeTile = async (ex, ey, stitchX, stitchY, first, label) => {
         stopIfAsked();
-        const r = el.getBoundingClientRect(), c = captureClip(el);
+        const r = el.getBoundingClientRect(), c = captureClip(el, true);
         const along = (stitch, lo, hi, off, clo, chi) => {
           if (stitch) return lo + off - clo;
           return lo >= clo && hi <= chi ? 0 : lo - clo;
@@ -9942,6 +11267,10 @@
           if (total > 1) await wait(80);
         }
         stopIfAsked();
+        // In a frame, the part this tile is of may lie outside the tab: the
+        // top page scrolls it in (idea 41).
+        if (framed) await revealInTab(intersectRect(el.getBoundingClientRect(), captureClip(el, true)));
+        stopIfAsked();
         const landed = Math.abs(scroller.scrollLeft - want.left) < 1.5 && Math.abs(scroller.scrollTop - want.top) < 1.5;
         // Pinned things come back into every tile after the first, so they
         // go whether or not the setting hides what is on top.
@@ -9951,6 +11280,8 @@
         html.classList.add("pnt-grabbing");
         await waitFrames();
         const before = el.getBoundingClientRect();
+        // The frame's place in the tab, too: the crop is taken from it.
+        const geoBefore = framed ? `${frameGeo.x},${frameGeo.y},${frameGeo.s}` : "";
         let img;
         try {
           img = await grabTab();
@@ -9959,7 +11290,12 @@
         }
         stopIfAsked();
         if (!out) {
-            ratio = img.width / window.innerWidth;
+            // The grab is of the whole tab; a frame measures against the tab.
+            // Device pixels per CSS pixel of this document: in a scaled frame,
+            // fewer (idea 45).
+            ratio = framed
+              ? (img.width / frameGeo.topInnerW) * (frameGeo.s || 1)
+              : img.width / window.innerWidth;
             srcScale = window.pntShot.fitScale(W, H, ratio);
             out = document.createElement("canvas");
             out.width = Math.max(1, Math.round(W * srcScale));
@@ -9967,7 +11303,8 @@
             ctx = out.getContext("2d");
           }
         const now = el.getBoundingClientRect();
-        if (!landed || !same(before, now)) {
+        const geoMoved = framed && geoBefore !== `${frameGeo.x},${frameGeo.y},${frameGeo.s}`;
+        if (!landed || !same(before, now) || geoMoved) {
           img.close();
           return false;
         }
@@ -9975,8 +11312,10 @@
         if (v.width && v.height) {
           // Both rectangles on whole device pixels. A crop at a fractional
           // position comes out with a half-transparent last column.
-          const sx0 = Math.round(v.left * ratio), sy0 = Math.round(v.top * ratio);
-          const sx1 = Math.round((v.left + v.width) * ratio), sy1 = Math.round((v.top + v.height) * ratio);
+          // The frame's offset in the tab, in this document's CSS pixels.
+          const ox = framed ? frameGeo.x / (frameGeo.s || 1) : 0, oy = framed ? frameGeo.y / (frameGeo.s || 1) : 0;
+          const sx0 = Math.round((v.left + ox) * ratio), sy0 = Math.round((v.top + oy) * ratio);
+          const sx1 = Math.round((v.left + v.width + ox) * ratio), sy1 = Math.round((v.top + v.height + oy) * ratio);
           const dx0 = Math.round((v.left - now.left) * srcScale), dy0 = Math.round((v.top - now.top) * srcScale);
           const dx1 = Math.min(out.width, Math.round((v.left + v.width - now.left) * srcScale));
           const dy1 = Math.min(out.height, Math.round((v.top + v.height - now.top) * srcScale));
@@ -10012,8 +11351,13 @@
       }
 
       fillThinEdges(out, covered, srcScale);
-      return { canvas: out, srcScale, tiles: total, retakes };
+      // Whatever no tile could reach is said, never handed over as if whole.
+      const slack = THIN_EDGE * srcScale;
+      const partial = covered.x0 > slack || covered.y0 > slack ||
+        covered.x1 < out.width - slack || covered.y1 < out.height - slack;
+      return { canvas: out, srcScale, tiles: total, retakes, partial };
     } finally {
+      if (framed && frameShotHeld) { frameShotHeld = false; busSend({ to: "top", kind: "hold", on: false }); }
       for (const node of hidden) node.removeAttribute("data-pnt-capture-hide");
       html.classList.remove("pnt-capturing", "pnt-grabbing");
       scroller.scrollTo({ left: start.left, top: start.top, behavior: "instant" });
@@ -10072,7 +11416,11 @@
       h: rect.height,
       radii: shotRadii(el, rect),
       label: buildSelector(el),
-      host: location.host,
+      // Where a frame's element lives, for the studio's title.
+      where: framePathText(),
+      // A frame the page draws scaled: the studio says the size on screen.
+      screenScale: IN_FRAME && frameGeo ? frameGeo.s || 1 : 1,
+      host: IN_FRAME && frameGeo ? frameGeo.topHost : location.host,
       pageBg: resolveBackgroundColor(document.body || el),
     };
     let raw = null;
@@ -10099,6 +11447,7 @@
     meta.srcScale = raw.srcScale;
     meta.tiles = raw.tiles;
     meta.retakes = raw.retakes || 0;
+    meta.partial = Boolean(raw.partial);
     meta.sample = window.pntShot.sample(raw.canvas);
     return { src: raw.canvas, meta };
   }
@@ -10134,6 +11483,13 @@
       await navigator.clipboard.write([item]);
       return true;
     } catch {
+      // A frame hands the write to the top frame, which the click was on.
+      if (IN_FRAME) {
+        try {
+          const res = await busSend({ to: "top", kind: "clip-image", dataUrl: await blobToDataUrl(blob), name, fallback });
+          if (res) return Boolean(res.ok);
+        } catch { /* fall through to the file */ }
+      }
       // Clipboard writes need a focused document and can be denied outright;
       // fall back to handing the user the file instead of losing the capture.
       if (fallback) downloadBlob(blob, name);
@@ -10204,7 +11560,7 @@
         showToast(EMPTY_PAYLOAD_NOTE, true);
         return;
       }
-      await navigator.clipboard.writeText(info);
+      await clipboardWriteText(info);
       setButtonSuccess(btnEl, "Copied!");
     } catch (err) {
       resetButton(btnEl);
@@ -10318,8 +11674,11 @@
       done();
       setButtonSuccess(btnEl, ok ? "Copied!" : "Downloaded!");
       if (stitched) removeToast();
+      if (shot.meta.partial) showToast("Part of the element could not be brought into view, and is missing from the picture", true);
       if (shotPrefs.shotStudio === "on" && probeActive && selectedElement === el) {
-        openShotStudio(shot, { copied: ok, name });
+        // A frame's studio opens over the whole tab, in the top frame (idea 8).
+        if (IN_FRAME && frameGeo) sendStudioToTop(shot, { copied: ok, name }).catch(() => {});
+        else openShotStudio(shot, { copied: ok, name });
       }
     } catch (err) {
       done();
@@ -10478,7 +11837,7 @@
     const copyLabel = copyBtn.querySelector("span");
     const preview = document.createElement("canvas");
     cam.appendChild(preview);
-    $(".pnt-ss-name").textContent = shot.meta.label;
+    $(".pnt-ss-name").textContent = shot.meta.where ? `${shot.meta.where} › ${shot.meta.label}` : shot.meta.label;
 
     studio = {
       shot, prefs, preview, view, cam, root,
@@ -10711,7 +12070,9 @@
         if (fileEl.firstChild) fileEl.appendChild(document.createElement("wbr"));
         fileEl.append(part);
       }
-      $(".pnt-ss-dims").textContent = `${Math.round(shot.meta.w).toLocaleString()} × ${Math.round(shot.meta.h).toLocaleString()} px element`;
+      $(".pnt-ss-dims").textContent = shot.meta.screenScale && Math.abs(shot.meta.screenScale - 1) > 0.01
+        ? `${Math.round(shot.meta.w * shot.meta.screenScale).toLocaleString()} × ${Math.round(shot.meta.h * shot.meta.screenScale).toLocaleString()} px on screen · frame at ${Math.round(shot.meta.screenScale * 100)}%`
+        : `${Math.round(shot.meta.w).toLocaleString()} × ${Math.round(shot.meta.h).toLocaleString()} px element`;
     }
     function val(key, text) {
       const v = fields[key] && fields[key].querySelector(".pnt-ss-val");
@@ -10987,6 +12348,7 @@
     studioEl.remove();
     studioEl = null;
     studio = null;
+    syncMirrorsShown();
   }
 
   // ===== Toast =====
