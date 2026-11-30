@@ -271,7 +271,14 @@ const HELPERS = `
 async function loadHarness(ws) {
   await send(ws, "Page.navigate", { url: `http://127.0.0.1:${PORT}/test/edit-harness.html` });
   await waitFor(
-    async () => await evaluate(ws, "return !!(window.__pntHarness && window.__pntProbe)"),
+    // __pntHarness and __pntProbe are defined by inline scripts above the
+    // <script src="../content.js"> tag, so they exist while content.js is
+    // still being fetched and compiled. A case that switched Point Mode on in
+    // that gap sent its TOGGLE_POINT to no one, and the click after it
+    // selected nothing (about 1 run in 10 once content.js passed 12k lines).
+    // content.js sets __pntContentLoaded on its first line, before it
+    // registers its listener in the same synchronous run.
+    async () => await evaluate(ws, "return !!(window.__pntHarness && window.__pntProbe && window.__pntContentLoaded)"),
     "the harness to boot"
   );
   // The harness re-fetches its stylesheets with a cache-busting query, so the
@@ -2852,7 +2859,11 @@ try {
         out.startsAtToolbar = near(m.left, bar.left) && near(m.top, bar.top) && near(m.width, bar.width);
       }
       const panel = document.getElementById("pnt-edit-panel");
-      out.arriving = panel.classList.contains("pnt-edit-arriving");
+      // The contents are held back while the surface travels: the panel's
+      // fade has only just begun. (Since the surface leaves on the next frame
+      // rather than two frames on, the class that holds them comes off in the
+      // same task, so its presence is no longer what to look for.)
+      out.arriving = parseFloat(getComputedStyle(panel).opacity) < 0.5;
       out.ticksEnter = document.getElementById("pnt-tether").classList.contains("pnt-tether-enter");
       // Mid-flight: the surface has left the toolbar and not yet reached the
       // panel, and the panel's contents are still fading in.

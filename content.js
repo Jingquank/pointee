@@ -5292,6 +5292,56 @@
   // mid-scrub. Changing which element you are tuning is deliberate: back out
   // to selection, click the next one, edit again.
 
+  // The page walks Edit Mode needs on entry — every stylesheet rule, every
+  // element's paint — are the bulk of the time between the Edit click and the
+  // panel moving (about 30ms on a laptop, four times that on a slow one). They
+  // are made ahead, in idle time while the selection is being looked at, and
+  // the click uses them when they are still true: the same element, the same
+  // stylesheets, and recent. Otherwise the click walks the page as before, so
+  // a single-page app that swapped its styles is never offered stale tokens.
+  const EDIT_WARM_MS = 20000;
+  let editWarm = null;
+  let editWarmHandle = 0;
+
+  function styleSignature() {
+    return document.styleSheets.length + ":" + document.querySelectorAll("style, link[rel~='stylesheet']").length;
+  }
+
+  function scheduleEditWarm() {
+    const cancel = window.cancelIdleCallback || clearTimeout;
+    if (editWarmHandle) cancel(editWarmHandle);
+    const el = selectedElement;
+    const run = () => {
+      editWarmHandle = 0;
+      if (!probeActive || editing || !el || selectedElement !== el || !el.isConnected) return;
+      const before = tokenIndex;
+      try {
+        const index = collectTokenSources();
+        // The family and type-style builders read the index from tokenIndex.
+        tokenIndex = index;
+        const families = buildTokenFamilies(el);
+        const typeStyles = collectTypeStyleUniverse(el);
+        editWarm = {
+          el, at: Date.now(), sig: styleSignature(),
+          index, families, typeStyles, ladders: groupTypeStyleLadders(typeStyles),
+          pageValues: collectPageValues(),
+        };
+      } catch {
+        editWarm = null;
+      } finally {
+        tokenIndex = before;
+      }
+    };
+    editWarmHandle = window.requestIdleCallback ? requestIdleCallback(run, { timeout: 600 }) : setTimeout(run, 120);
+  }
+
+  function takeEditWarm(el) {
+    const w = editWarm;
+    editWarm = null;
+    if (!w || w.el !== el || Date.now() - w.at > EDIT_WARM_MS || w.sig !== styleSignature()) return null;
+    return w;
+  }
+
   function enterEditMode() {
     if (!probeActive || !selectedElement || editing) return;
     // Measured before the chrome hides: the rect the panel grows from.
@@ -5303,15 +5353,16 @@
     // scales. Rebuilt each time rather than cached across entries: single-page
     // apps inject styles as you navigate, and a stale index would offer tokens
     // that no longer exist.
-    tokenIndex = collectTokenSources();
-    editTokenFamilies = buildTokenFamilies(selectedElement);
+    const warm = takeEditWarm(selectedElement);
+    tokenIndex = warm ? warm.index : collectTokenSources();
+    editTokenFamilies = warm ? warm.families : buildTokenFamilies(selectedElement);
     // Type styles ride the same lifecycle: universe and ladders once per
     // entry, the claim re-derived on refresh because drift moves with edits.
-    editTypeStyles = collectTypeStyleUniverse(selectedElement);
-    editTypeLadders = groupTypeStyleLadders(editTypeStyles);
+    editTypeStyles = warm ? warm.typeStyles : collectTypeStyleUniverse(selectedElement);
+    editTypeLadders = warm ? warm.ladders : groupTypeStyleLadders(editTypeStyles);
     editTypeClaim = detectTypeStyle(selectedElement);
     // The page's own values, for the ladders and the picker's second palette.
-    editPageValues = collectPageValues();
+    editPageValues = warm ? warm.pageValues : collectPageValues();
     // Anything the page was not allowed to read is chased through the service
     // worker and folded in when it lands. Not awaited: the panel opens now.
     topUpBlockedSheets(selectedElement);
@@ -5503,17 +5554,17 @@
     } else if (ride) {
       ride.remove();
     }
-    // Two frames: one for the start rect to paint, one for the transition to
-    // read the change.
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (!morphEl || !editPanelEl) return;
-      placeMorph(morphEl, to);
-      if (ride && ride.isConnected && end) {
-        ride.style.left = `${Math.round(end.x)}px`;
-        ride.style.top = `${Math.round(end.y)}px`;
-      }
-      editPanelEl.classList.remove("pnt-edit-arriving");
-    }));
+    // The start is made real for the transition with one style read, and the
+    // move is set in the same task: the surface leaves on the very next frame
+    // instead of waiting two for paint (about 33ms of a dead click).
+    void morphEl.offsetWidth;
+    void editPanelEl.offsetWidth;
+    placeMorph(morphEl, to);
+    if (ride && ride.isConnected && end) {
+      ride.style.left = `${Math.round(end.x)}px`;
+      ride.style.top = `${Math.round(end.y)}px`;
+    }
+    editPanelEl.classList.remove("pnt-edit-arriving");
     morphTimer = setTimeout(clearMorph, 260);
   }
 
@@ -5528,11 +5579,10 @@
       if (!to) return;
       morphEl = buildMorph(from, false);
       morphEl.classList.add("pnt-morph-out");
-      requestAnimationFrame(() => {
-        if (!morphEl) return;
-        placeMorph(morphEl, to);
-        morphEl.classList.add("pnt-morph-gone");
-      });
+      // Same as the way in: one style read, and it moves on the next frame.
+      void morphEl.offsetWidth;
+      placeMorph(morphEl, to);
+      morphEl.classList.add("pnt-morph-gone");
       morphTimer = setTimeout(clearMorph, 220);
     });
   }
@@ -9947,6 +9997,7 @@
     }
 
     showToolbar(target);
+    scheduleEditWarm();
     // A frame sends its new chrome to the top frame now, not on its next
     // animation frame: a page busy animating can hold that back for seconds,
     // and the click would look like it did nothing (Break E5).
