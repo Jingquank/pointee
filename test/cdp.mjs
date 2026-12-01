@@ -299,6 +299,7 @@ let failures = 0;
 
 // PNT_ONLY=handoff node test/cdp.mjs runs only the checks whose name contains it.
 const ONLY = process.env.PNT_ONLY;
+const LIGHT = { name: "prefers-color-scheme", value: "light" };
 async function check(name, fn) {
   if (ONLY && !name.includes(ONLY)) return;
   const errs = [];
@@ -348,6 +349,12 @@ try {
   ws = await connect(page.webSocketDebuggerUrl);
   await send(ws, "Page.enable");
   await send(ws, "Runtime.enable");
+  // Pointee's theme follows the system's, and headless Chrome takes it from
+  // the OS: a Mac set to switch appearance at night ran the suite dark, where
+  // white text on the dark Layers pane needs no plate or halo, and the
+  // readability case failed every night (and passed every morning). The page
+  // is pinned light; a case that wants other media lists this one with it.
+  await send(ws, "Emulation.setEmulatedMedia", { features: [LIGHT] });
 
   console.log(`${browserPath.split("/").pop()} — ${version.Browser}\n`);
 
@@ -1600,11 +1607,23 @@ try {
         window.__t.prefs({ inspectorLayerAid: mode });
         window.__t.esc();
         window.__t.select("#aid-fixture");
-        await new Promise((r) => setTimeout(r, 60));
+        // The picture is drawn a task after the card and its aid a task after
+        // that, so on a busy machine a fixed wait came up short and read the
+        // planes bare. Wait for what this mode draws instead, up to 3s.
+        const until = async (ok) => { const t0 = performance.now(); while (!ok() && performance.now() - t0 < 3000) await new Promise((r) => setTimeout(r, 20)); };
+        await until(() => document.querySelector('#pnt-label .pnt-insp-mode button[aria-label="Layers"]'));
         const label = document.getElementById("pnt-label");
         const layers = label.querySelector('.pnt-insp-mode button[aria-label="Layers"]');
         if (layers.getAttribute("aria-pressed") !== "true") layers.click();
-        await new Promise((r) => setTimeout(r, 120));
+        const textPlane = () => { const p = label.querySelectorAll(".pnt-insp-plane"); return p.length === 2 ? p[1] : null; };
+        await until(() => {
+          const t = textPlane();
+          if (!t) return false;
+          if (mode === "ghost") return t.querySelector(".pnt-insp-ghost");
+          if (mode === "plate") return t.classList.contains("pnt-insp-plated");
+          return [...t.querySelectorAll("[style*='text-shadow']")].some((n) => getComputedStyle(n).textShadow !== "none");
+        });
+        await new Promise((r) => setTimeout(r, 40));
         const planes = [...label.querySelectorAll(".pnt-insp-plane")];
         const text = planes[planes.length - 1], fill = planes[0];
         out[mode] = {
@@ -2433,7 +2452,7 @@ try {
   // chrome, because a rule declared after the block at the same specificity
   // beats it on source order and nothing else would ever say so.
   await check("reduced motion · everything in the inventory holds still", async (fail) => {
-    await send(ws, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await send(ws, "Emulation.setEmulatedMedia", { features: [LIGHT, { name: "prefers-reduced-motion", value: "reduce" }] });
     const r = await evaluate(ws, `
       const anim = (el) => (el ? getComputedStyle(el).animationName : "missing");
       window.__t.select(".card h2");
@@ -2476,7 +2495,7 @@ try {
       window.__t.esc();
       return out;
     `);
-    await send(ws, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    await send(ws, "Emulation.setEmulatedMedia", { features: [LIGHT, { name: "prefers-reduced-motion", value: "no-preference" }] });
     if (!r.pref) fail("the emulated preference did not reach the page");
     const inventory = [["ants", r.ants], ["marquee", r.marquee], ["lens", r.lens],
       ["click flash", r.flash], ["check", r.check], ["undo flash", r.undo]];
@@ -2930,7 +2949,7 @@ try {
   });
 
   await check("handoff · reduced motion crossfades and draws no surface", async (fail) => {
-    await send(ws, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await send(ws, "Emulation.setEmulatedMedia", { features: [LIGHT, { name: "prefers-reduced-motion", value: "reduce" }] });
     let r;
     try {
       r = await evaluate(ws, `
@@ -2946,7 +2965,7 @@ try {
         return out;
       `);
     } finally {
-      await send(ws, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+      await send(ws, "Emulation.setEmulatedMedia", { features: [LIGHT, { name: "prefers-reduced-motion", value: "no-preference" }] });
     }
     if (r.morph) fail("a surface travelled under the reduced-motion preference");
     if (r.panelOpacity !== "1") fail(`the panel did not arrive: opacity ${r.panelOpacity}`);
