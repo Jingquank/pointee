@@ -10032,7 +10032,7 @@
     if (shotRun) return;
 
     // A quick copy is in flight: same rule — no new selection, and no second
-    // copy over the first, while its exit beat runs.
+    // copy over the first, while its copy is in flight.
     if (quickCopyPending) return;
 
     // The page is inert while editing: no re-selecting, and no Option+click
@@ -11714,13 +11714,16 @@
   // they keep the manual button, and Alt+click is exempt because it anchors
   // a measurement, which needs the selection to stay.
   //
-  // The exit waits one beat after a successful copy so the button's "Copied!"
-  // acknowledgement is seen before the teardown removes the button that says
-  // it. A failed copy — empty payload, clipboard refused — does not exit:
-  // the toast has already said why, and the selection stays to retry from.
-  // While a quick copy is in flight, page clicks are ignored, the same rule
-  // a running screenshot gets.
-  const QUICK_EXIT_DELAY_MS = 700;
+  // The exit is immediate once the clipboard write lands — holding the
+  // selection for a beat so the button could say "Copied!" read as lag, and
+  // the button is torn down with the mode anyway. The acknowledgement moves
+  // to a toast shown after the teardown: the one place a toast outlives
+  // switching off, because here it is the confirmation, not a leftover. The
+  // exit itself only happens on success, so the chrome vanishing already
+  // says it worked, and the toast says it in words. A failed copy — empty
+  // payload, clipboard refused — does not exit: the toast has already said
+  // why, and the selection stays to retry from. While a quick copy is in
+  // flight, page clicks are ignored, the same rule a running screenshot gets.
   let quickCopyPending = false;
 
   async function quickCopyAndExit(el) {
@@ -11733,20 +11736,17 @@
     } catch {
       copied = false; // copyElement reports its own failures; this only unblocks
     }
-    if (!copied) {
-      quickCopyPending = false;
-      return;
-    }
-    setTimeout(() => {
-      quickCopyPending = false;
-      // Escaped, edited or shot against during the beat: the user changed
-      // their mind inside it, so the exit they pre-empted stays pre-empted.
-      if (!probeActive || editing || shotRun || selectedElement !== el) return;
-      // Escape's last stage, verbatim: the worker clears the badge and
-      // switches every frame off, then this frame switches itself off.
-      chrome.runtime.sendMessage({ type: "DEACTIVATE" });
-      deactivate();
-    }, QUICK_EXIT_DELAY_MS);
+    quickCopyPending = false;
+    if (!copied) return;
+    // Escaped, edited or shot against while the copy was in flight: the user
+    // changed their mind inside it, so the exit they pre-empted stays
+    // pre-empted.
+    if (!probeActive || editing || shotRun || selectedElement !== el) return;
+    // Escape's last stage, verbatim: the worker clears the badge and
+    // switches every frame off, then this frame switches itself off.
+    chrome.runtime.sendMessage({ type: "DEACTIVATE" });
+    deactivate();
+    showToast("Copied!");
   }
 
   // ----- The Screenshot button as a stop button -----

@@ -1395,14 +1395,18 @@ try {
       navigator.clipboard.writeText = (t) => { text = t; return Promise.resolve(); };
       window.__t.probeOn();
       window.__t.select(".card");
-      await new Promise((r) => setTimeout(r, 1200));
+      // No beat before the exit: long gone by the time a leisurely assertion
+      // would look, so 350ms is already generous.
+      await new Promise((r) => setTimeout(r, 350));
       navigator.clipboard.writeText = real;
+      const toast = document.querySelector("#pnt-toast, .pnt-toast");
       const out = {
         text,
         keys: window.__t.keys(text),
         active: window.__pntHarness.isActive(),
         pointClass: document.documentElement.classList.contains("pnt-point-active"),
         toolbar: !!document.getElementById("pnt-toolbar"),
+        toast: toast ? toast.textContent : null,
       };
       window.__t.copyDefaults();
       return out;
@@ -1412,6 +1416,9 @@ try {
     if (seen.active) fail("Point Mode is still on after the quick copy");
     if (seen.pointClass) fail("the point-mode class survived the switch-off");
     if (seen.toolbar) fail("the toolbar survived the switch-off");
+    if (!seen.toast || !/Copied/.test(seen.toast)) {
+      fail(`the exit left no word that the copy landed: ${JSON.stringify(seen.toast)}`);
+    }
   });
 
   await check("copy · quick copy leaves an Alt+click selection to measure", async (fail) => {
