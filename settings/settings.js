@@ -68,6 +68,7 @@ const COPY_PREFS = {
   copyDepth: ["3", "2", "1"],
   copyHtmlFallback: ["on", "off"],
   copyFence: ["on", "off"],
+  copyQuickSelect: ["off", "on"],
 };
 
 // Mirror of INSPECTOR_PREFS in content.js — change both.
@@ -395,6 +396,11 @@ function paintPayload() {
     payNoteEl.className = "sp-pay-note sp-pay-warn";
     payNoteEl.innerHTML = "Nothing delimits this block now — no fence, no code block. " +
       "It will run straight into the sentence you wrote around it.";
+  } else if (prefs.copyQuickSelect === "on") {
+    payNoteEl.className = "sp-pay-note";
+    payNoteEl.innerHTML = "<b>Quick copy on select is on:</b> clicking an element puts this " +
+      "payload on the clipboard and switches Point Mode off. Alt+click still " +
+      "selects without copying, so measuring from a fresh selection works.";
   } else {
     payNoteEl.className = "sp-pay-note";
     payNoteEl.textContent = "";

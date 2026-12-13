@@ -91,6 +91,10 @@ your own instruction is the loudest thing in the prompt.
 Every field can be switched off and three more switched on; the HTML block has four
 sizes. See **Copying** under Settings.
 
+**Quick copy on select** skips the second click: with it on, clicking an element copies
+its pointer and switches Point Mode off in the same gesture. Alt+click still selects
+without copying, so measuring from a fresh selection works as before.
+
 ### Edit
 
 The pencil opens a panel attached to the element's edge: an inspector column of the
@@ -147,7 +151,7 @@ Changes reach open tabs immediately, without a reload.
 | **Selection** | Where the four actions sit: on the element's edge as a pill, beside the readout's lines, under its name, or along its bottom as a labelled bar |
 | **Measuring** | How redlines read and draw: px or rem, whole or tenths, where the value pill sits, guides, a quiet overlay, and whether flush edges are marked |
 | **Editing** | Whether the panel shows every group it can edit or only the ones the element has, how token values are offered, and deep shader capture for single-frame canvases |
-| **Copying** | Which fields ride along in the pointer, how much HTML comes with them, and whether the block is fenced — with a live preview of the payload itself |
+| **Copying** | Which fields ride along in the pointer, how much HTML comes with them, whether the block is fenced, and quick copy on select — with a live preview of the payload itself |
 
 Everything is stored on this device with `chrome.storage.local` and never leaves it.
 

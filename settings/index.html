@@ -220,14 +220,32 @@
         <h2 class="sp-legend" id="copying-legend">Copying</h2>
         <div class="sp-section-body">
           <p class="sp-sub">
-            What <strong>Copy Code</strong> and the edit panel's copy button put
-            on the clipboard. The payload is a pointer — it names the construct
-            you mean and then gets out of the way, so your own instruction stays
-            the loudest thing in the prompt. Defaults are what the extension
-            copied before this section existed.
+            What <strong>Copy Code</strong>, a quick-copy click and the edit
+            panel's copy button put on the clipboard. The payload is a pointer
+            — it names the construct you mean and then gets out of the way, so
+            your own instruction stays the loudest thing in the prompt.
+            Defaults are what the extension copied before this section existed.
           </p>
 
           <div class="sp-sheet" id="copy-sheet">
+            <div class="sp-sheet-group">
+              <p class="sp-sheet-cat" aria-hidden="true">When you select</p>
+              <div class="sp-spec">
+                <span class="sp-spec-label" id="lbl-c-quick">Quick copy on select</span>
+                <i class="sp-spec-leader" aria-hidden="true"></i>
+                <button type="button" class="sp-switch" role="switch" data-sw="copyQuickSelect" aria-labelledby="lbl-c-quick"></button>
+              </div>
+              <p class="sp-note">
+                One click, done: clicking an element copies the payload below
+                and switches Point Mode off — no second click on
+                <strong>Copy Code</strong>, and no Esc to leave. <strong>Alt+click</strong>
+                still selects without copying, so measuring from a fresh
+                selection keeps working, and <strong>Select Parent</strong> and
+                the crumb stay manual. If there is nothing to copy, Point Mode
+                stays on and says why.
+              </p>
+            </div>
+
             <div class="sp-sheet-group">
               <div class="sp-spec">
                 <span class="sp-spec-label" id="lbl-preset">Fields</span>

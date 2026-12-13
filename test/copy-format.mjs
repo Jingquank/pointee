@@ -38,6 +38,7 @@ const COPY_PREFS = {
   copyDepth: ["3", "2", "1"],
   copyHtmlFallback: ["on", "off"],
   copyFence: ["on", "off"],
+  copyQuickSelect: ["off", "on"],
 };
 
 // Mirror of COPY_ORDER in content.js — change both.

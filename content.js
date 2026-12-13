@@ -359,6 +359,12 @@
   // full subtree when neither did. Splitting the fallback out of the choice is
   // deliberate: with it welded on, turning `source` and `component` off to slim
   // a payload would silently balloon the HTML block instead.
+  //
+  // copyQuickSelect rides along in this roster so storage, reset and the
+  // settings sheet share the one path, but it is not a payload field: it
+  // changes nothing about what a copy contains, only when the copy happens —
+  // on the click that selects, followed by switching Point Mode off (see
+  // quickCopyAndExit). Off by default, so selecting behaves as it always has.
   const COPY_PREFS = {
     copySource: ["on", "off"],
     copyComponent: ["on", "off"],
@@ -376,6 +382,7 @@
     copyDepth: ["3", "2", "1"],
     copyHtmlFallback: ["on", "off"],
     copyFence: ["on", "off"],
+    copyQuickSelect: ["off", "on"],
   };
   const copyPrefs = {};
   for (const key of Object.keys(COPY_PREFS)) copyPrefs[key] = COPY_PREFS[key][0];
@@ -9961,6 +9968,10 @@
     // (idea 36). Stop is on the toolbar, which is ours and handled above.
     if (shotRun) return;
 
+    // A quick copy is in flight: same rule — no new selection, and no second
+    // copy over the first, while its exit beat runs.
+    if (quickCopyPending) return;
+
     // The page is inert while editing: no re-selecting, and no Option+click
     // re-anchoring either, since that path runs through selection. Measuring
     // still works — it just cannot move the thing being edited.
@@ -9974,8 +9985,16 @@
     // Clicking while measuring re-anchors: deselectElement() above ended the
     // previous redline, so re-enter from the event's own modifier state. The
     // new selection is also the element under the cursor, so nothing draws
-    // until the pointer moves onto something else.
-    if (e.altKey) startRedline();
+    // until the pointer moves onto something else. Alt skips quick copy for
+    // the same reason: a measurement needs the selection to stay.
+    if (e.altKey) {
+      startRedline();
+      return;
+    }
+
+    // Quick copy on select: this click already selected, so it copies too,
+    // and Point Mode switches itself off once the copy lands.
+    if (copyPrefs.copyQuickSelect === "on") quickCopyAndExit(target);
   }
 
   // Selection from anywhere: a click, a crumb, or a frame stepping out to its
@@ -11603,20 +11622,68 @@
   }
 
   // ===== Clipboard Actions =====
+  // Reports whether anything reached the clipboard: the toolbar button ignores
+  // the answer, quickCopyAndExit below acts on it.
   async function copyElement(el, btnEl) {
     try {
       const info = buildElementInfo(el);
       if (!info) {
         resetButton(btnEl);
         showToast(EMPTY_PAYLOAD_NOTE, true);
-        return;
+        return false;
       }
       await clipboardWriteText(info);
       setButtonSuccess(btnEl, "Copied!");
+      return true;
     } catch (err) {
       resetButton(btnEl);
       showToast("Failed to copy: " + err.message, true);
+      return false;
     }
+  }
+
+  // ----- Quick copy on select -----
+  // On, the click that selects an element also copies it and then switches
+  // Point Mode off — the second click on Copy Code, and the third on Esc or
+  // the toolbar icon, both gone. Only that page click goes through here
+  // (onClick is the sole caller): Select Parent, the crumb and a frame
+  // stepping out are navigation inside a selection still being shaped, so
+  // they keep the manual button, and Alt+click is exempt because it anchors
+  // a measurement, which needs the selection to stay.
+  //
+  // The exit waits one beat after a successful copy so the button's "Copied!"
+  // acknowledgement is seen before the teardown removes the button that says
+  // it. A failed copy — empty payload, clipboard refused — does not exit:
+  // the toast has already said why, and the selection stays to retry from.
+  // While a quick copy is in flight, page clicks are ignored, the same rule
+  // a running screenshot gets.
+  const QUICK_EXIT_DELAY_MS = 700;
+  let quickCopyPending = false;
+
+  async function quickCopyAndExit(el) {
+    if (quickCopyPending) return;
+    quickCopyPending = true;
+    const btnEl = toolbarEl?.querySelector('[data-action="copy"]');
+    let copied = false;
+    try {
+      copied = await copyElement(el, btnEl);
+    } catch {
+      copied = false; // copyElement reports its own failures; this only unblocks
+    }
+    if (!copied) {
+      quickCopyPending = false;
+      return;
+    }
+    setTimeout(() => {
+      quickCopyPending = false;
+      // Escaped, edited or shot against during the beat: the user changed
+      // their mind inside it, so the exit they pre-empted stays pre-empted.
+      if (!probeActive || editing || shotRun || selectedElement !== el) return;
+      // Escape's last stage, verbatim: the worker clears the badge and
+      // switches every frame off, then this frame switches itself off.
+      chrome.runtime.sendMessage({ type: "DEACTIVATE" });
+      deactivate();
+    }, QUICK_EXIT_DELAY_MS);
   }
 
   // ----- The Screenshot button as a stop button -----
