@@ -68,6 +68,7 @@ const COPY_PREFS = {
   copyDepth: ["3", "2", "1"],
   copyHtmlFallback: ["on", "off"],
   copyFence: ["on", "off"],
+  copyQuickSelect: ["off", "on"],
 };
 
 // Mirror of INSPECTOR_PREFS in content.js — change both.
@@ -395,6 +396,11 @@ function paintPayload() {
     payNoteEl.className = "sp-pay-note sp-pay-warn";
     payNoteEl.innerHTML = "Nothing delimits this block now — no fence, no code block. " +
       "It will run straight into the sentence you wrote around it.";
+  } else if (prefs.copyQuickSelect === "on") {
+    payNoteEl.className = "sp-pay-note";
+    payNoteEl.innerHTML = "<b>Quick copy on select is on:</b> clicking an element puts this " +
+      "payload on the clipboard and switches Point Mode off. Alt+click still " +
+      "selects without copying, so measuring from a fresh selection works.";
   } else {
     payNoteEl.className = "sp-pay-note";
     payNoteEl.textContent = "";
@@ -908,6 +914,10 @@ store.onChange((changes, area) => {
       paintTheme();
     }
   }
+  if (changes.pointShortcut && typeof changes.pointShortcut.newValue === "string") {
+    pointShortcut = changes.pointShortcut.newValue;
+    paintShortcut();
+  }
   let touched = false;
   for (const key of Object.keys(ALL_PREFS)) {
     if (!changes[key]) continue;
@@ -920,13 +930,15 @@ store.onChange((changes, area) => {
   if (touched) paintPrefs();
 });
 
-store.get([THEME_KEY, ...Object.keys(ALL_PREFS)], (stored) => {
+store.get([THEME_KEY, ...Object.keys(ALL_PREFS), "pointShortcut"], (stored) => {
   if (stored && typeof stored[THEME_KEY] === "string") current = migrateThemeId(stored[THEME_KEY]);
   for (const key of Object.keys(ALL_PREFS)) {
     if (stored && ALL_PREFS[key].includes(stored[key])) prefs[key] = stored[key];
   }
+  if (stored && typeof stored.pointShortcut === "string") pointShortcut = stored.pointShortcut;
   paintTheme();
   paintPrefs();
+  paintShortcut();
 });
 
 // The sidebar marks the section most in view. A pointer over a link already
@@ -957,6 +969,93 @@ const versionEl = document.getElementById("sp-version");
 if (versionEl && typeof chrome !== "undefined" && chrome.runtime?.getManifest) {
   versionEl.textContent = chrome.runtime.getManifest().version;
 }
+
+// ===== The toggle shortcut recorder =====
+// The combination lives in storage as one string — "ctrl+shift+KeyP" or ""
+// when off — in exactly the shape content.js parses, and this page shows it
+// back in the register the sheet uses everywhere else. Recording is a
+// capture-phase keydown listener that lives only while Record is armed:
+// modifier-only presses and bare keys pass by (a bare key is typing, and
+// Shift alone is just a capital), the first real combination binds, Esc
+// backs out. The default above is mirrored from content.js — change both.
+const DEFAULT_POINT_SHORTCUT = "ctrl+shift+KeyP";
+let pointShortcut = DEFAULT_POINT_SHORTCUT;
+let recordingShortcut = false;
+
+const shortcutValueEl = document.getElementById("shortcut-value");
+const shortcutRecordEl = document.getElementById("shortcut-record");
+const shortcutClearEl = document.getElementById("shortcut-clear");
+
+const SHORTCUT_KEY_LABELS = {
+  Comma: ",", Period: ".", Minus: "-", Equal: "=", Slash: "/", Backslash: "\\",
+  Semicolon: ";", Quote: "'", BracketLeft: "[", BracketRight: "]", Backquote: "`",
+  Space: "Space",
+};
+const SHORTCUT_MOD_LABELS = { ctrl: "Ctrl", meta: "Meta", alt: "Alt", shift: "Shift" };
+
+function prettyShortcut(stored) {
+  if (!stored) return "Not set";
+  const parts = stored.split("+");
+  const code = parts.pop();
+  const key = SHORTCUT_KEY_LABELS[code] || code.replace(/^Key/, "").replace(/^Digit/, "");
+  const mods = parts.map((m) => SHORTCUT_MOD_LABELS[m.toLowerCase()] || m);
+  return [...mods, key].join("+");
+}
+
+function paintShortcut() {
+  if (!shortcutValueEl) return;
+  shortcutValueEl.textContent = prettyShortcut(pointShortcut);
+  shortcutClearEl.hidden = !pointShortcut;
+  shortcutRecordEl.textContent = recordingShortcut ? "Press keys… (Esc cancels)" : "Record";
+  shortcutRecordEl.setAttribute("aria-pressed", String(recordingShortcut));
+}
+
+function stopRecording() {
+  if (!recordingShortcut) return;
+  recordingShortcut = false;
+  window.removeEventListener("keydown", onRecordedShortcut, true);
+  paintShortcut();
+}
+
+function onRecordedShortcut(e) {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    stopRecording();
+    return;
+  }
+  if (e.repeat) return;
+  // Modifiers on their own are the prelude, not the combination.
+  if (/^(Shift|Control|Alt|Meta)(Left|Right)$/.test(e.code) || e.code === "CapsLock") return;
+  // A modifier is required: without one this is typing, and binding it would
+  // swallow a letter from every page.
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const mods = [];
+  if (e.ctrlKey) mods.push("ctrl");
+  if (e.metaKey) mods.push("meta");
+  if (e.altKey) mods.push("alt");
+  if (e.shiftKey) mods.push("shift");
+  pointShortcut = [...mods, e.code].join("+");
+  store.set({ pointShortcut });
+  stopRecording();
+  announce(savedCopying, `Keyboard shortcut · ${prettyShortcut(pointShortcut)}`);
+}
+
+shortcutRecordEl?.addEventListener("click", () => {
+  if (recordingShortcut) return stopRecording();
+  recordingShortcut = true;
+  window.addEventListener("keydown", onRecordedShortcut, true);
+  paintShortcut();
+});
+shortcutClearEl?.addEventListener("click", () => {
+  stopRecording();
+  pointShortcut = "";
+  store.set({ pointShortcut: "" });
+  paintShortcut();
+  announce(savedCopying, "Keyboard shortcut · off");
+});
+paintShortcut();
 
 // The rail, on the two surfaces this page scrolls: the page itself, and the
 // payload box under Copying. One scrollbar for every surface the chrome

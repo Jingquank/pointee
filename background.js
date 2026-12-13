@@ -95,6 +95,13 @@ async function ensureFrames(tabId, activate) {
 
 // Handle messages from content script
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // The page-side toggle shortcut (content.js) asks rather than acts: this
+  // worker's activeTabs is the authority on whether Point Mode is on, and
+  // flipping it here runs the same broadcast the toolbar icon gets.
+  if (msg.type === "PNT_TOGGLE_POINT" && sender.tab) {
+    togglePoint({ id: sender.tab.id });
+  }
+
   if (msg.type === "DEACTIVATE" && sender.tab) {
     activeTabs.delete(sender.tab.id);
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: "" });

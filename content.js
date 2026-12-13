@@ -359,6 +359,12 @@
   // full subtree when neither did. Splitting the fallback out of the choice is
   // deliberate: with it welded on, turning `source` and `component` off to slim
   // a payload would silently balloon the HTML block instead.
+  //
+  // copyQuickSelect rides along in this roster so storage, reset and the
+  // settings sheet share the one path, but it is not a payload field: it
+  // changes nothing about what a copy contains, only when the copy happens —
+  // on the click that selects, followed by switching Point Mode off (see
+  // quickCopyAndExit). Off by default, so selecting behaves as it always has.
   const COPY_PREFS = {
     copySource: ["on", "off"],
     copyComponent: ["on", "off"],
@@ -376,6 +382,7 @@
     copyDepth: ["3", "2", "1"],
     copyHtmlFallback: ["on", "off"],
     copyFence: ["on", "off"],
+    copyQuickSelect: ["off", "on"],
   };
   const copyPrefs = {};
   for (const key of Object.keys(COPY_PREFS)) copyPrefs[key] = COPY_PREFS[key][0];
@@ -428,6 +435,69 @@
       if (changes[key]) setShotPref(key, changes[key].newValue);
     }
   });
+
+  // ===== Toggle Shortcut =====
+  // One combination toggles Point Mode from the keyboard, bound in Settings
+  // (Copying → When you select → Record). Stored as one string —
+  // "ctrl+shift+KeyP": held modifiers lowercase in a fixed order, then the
+  // KeyboardEvent.code verbatim — or "" when switched off. It is a bespoke
+  // string pref, not a roster member: rosters enumerate values, a recorded
+  // combination is whichever keys the user pressed.
+  //
+  // Page-side rather than a manifest command, on evidence: suggested_key
+  // defaults are not applied to unpacked installs (checked in Brave, where
+  // the command registers with an empty shortcut), so the default would be
+  // a fiction for anyone loading the extension by hand, and reassigning it
+  // would mean hunting through the browser's shortcuts page for one row.
+  // Recording here binds instantly on every install kind. The cost is one
+  // always-on capture listener — it only ever compares against the stored
+  // combination (exact modifiers, so Ctrl+P and Ctrl+Shift+P stay distinct)
+  // and stays out of text fields, where typing wins.
+  const DEFAULT_POINT_SHORTCUT = "ctrl+shift+KeyP"; // Mirror in settings.js — change both.
+  let pointShortcut = DEFAULT_POINT_SHORTCUT;
+
+  function parsePointShortcut(value) {
+    if (typeof value !== "string" || !value) return null;
+    const parts = value.split("+");
+    const code = parts.pop();
+    if (!code || /^(ctrl|meta|alt|shift)$/i.test(code)) return null;
+    const held = { ctrl: false, meta: false, alt: false, shift: false };
+    for (const part of parts) {
+      const name = part.toLowerCase();
+      if (!(name in held)) return null;
+      held[name] = true;
+    }
+    return { code, ...held };
+  }
+
+  chrome.storage?.local.get("pointShortcut", (stored) => {
+    if (stored && typeof stored.pointShortcut === "string") pointShortcut = stored.pointShortcut;
+  });
+  chrome.storage?.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.pointShortcut && typeof changes.pointShortcut.newValue === "string") {
+      pointShortcut = changes.pointShortcut.newValue;
+    }
+  });
+
+  // Registered now, not in activate(): this listener is what turns the rest
+  // of the machinery on. It asks the worker to flip rather than toggling
+  // locally — the worker's activeTabs is the authority, and its broadcast
+  // reaches every frame (this one included) in step.
+  function onToggleShortcutKeyDown(e) {
+    if (e.repeat) return;
+    const s = parsePointShortcut(pointShortcut);
+    if (!s) return;
+    if (e.code !== s.code || e.ctrlKey !== s.ctrl || e.metaKey !== s.meta
+        || e.altKey !== s.alt || e.shiftKey !== s.shift) return;
+    // Typing wins: in a field the combination is not ours to take, the edit
+    // panel's own inputs included.
+    if (isTextEntry(e.target)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    chrome.runtime.sendMessage({ type: "PNT_TOGGLE_POINT" });
+  }
+  document.addEventListener("keydown", onToggleShortcutKeyDown, true);
 
   // The quiet-overlay preference paints entirely from CSS; this class is its
   // only JS surface. Held low (removed) whenever redline itself is off.
@@ -9961,6 +10031,10 @@
     // (idea 36). Stop is on the toolbar, which is ours and handled above.
     if (shotRun) return;
 
+    // A quick copy is in flight: same rule — no new selection, and no second
+    // copy over the first, while its copy is in flight.
+    if (quickCopyPending) return;
+
     // The page is inert while editing: no re-selecting, and no Option+click
     // re-anchoring either, since that path runs through selection. Measuring
     // still works — it just cannot move the thing being edited.
@@ -9974,8 +10048,16 @@
     // Clicking while measuring re-anchors: deselectElement() above ended the
     // previous redline, so re-enter from the event's own modifier state. The
     // new selection is also the element under the cursor, so nothing draws
-    // until the pointer moves onto something else.
-    if (e.altKey) startRedline();
+    // until the pointer moves onto something else. Alt skips quick copy for
+    // the same reason: a measurement needs the selection to stay.
+    if (e.altKey) {
+      startRedline();
+      return;
+    }
+
+    // Quick copy on select: this click already selected, so it copies too,
+    // and Point Mode switches itself off once the copy lands.
+    if (copyPrefs.copyQuickSelect === "on") quickCopyAndExit(target);
   }
 
   // Selection from anywhere: a click, a crumb, or a frame stepping out to its
@@ -11603,20 +11685,68 @@
   }
 
   // ===== Clipboard Actions =====
+  // Reports whether anything reached the clipboard: the toolbar button ignores
+  // the answer, quickCopyAndExit below acts on it.
   async function copyElement(el, btnEl) {
     try {
       const info = buildElementInfo(el);
       if (!info) {
         resetButton(btnEl);
         showToast(EMPTY_PAYLOAD_NOTE, true);
-        return;
+        return false;
       }
       await clipboardWriteText(info);
       setButtonSuccess(btnEl, "Copied!");
+      return true;
     } catch (err) {
       resetButton(btnEl);
       showToast("Failed to copy: " + err.message, true);
+      return false;
     }
+  }
+
+  // ----- Quick copy on select -----
+  // On, the click that selects an element also copies it and then switches
+  // Point Mode off — the second click on Copy Code, and the third on Esc or
+  // the toolbar icon, both gone. Only that page click goes through here
+  // (onClick is the sole caller): Select Parent, the crumb and a frame
+  // stepping out are navigation inside a selection still being shaped, so
+  // they keep the manual button, and Alt+click is exempt because it anchors
+  // a measurement, which needs the selection to stay.
+  //
+  // The exit is immediate once the clipboard write lands — holding the
+  // selection for a beat so the button could say "Copied!" read as lag, and
+  // the button is torn down with the mode anyway. The acknowledgement moves
+  // to a toast shown after the teardown: the one place a toast outlives
+  // switching off, because here it is the confirmation, not a leftover. The
+  // exit itself only happens on success, so the chrome vanishing already
+  // says it worked, and the toast says it in words. A failed copy — empty
+  // payload, clipboard refused — does not exit: the toast has already said
+  // why, and the selection stays to retry from. While a quick copy is in
+  // flight, page clicks are ignored, the same rule a running screenshot gets.
+  let quickCopyPending = false;
+
+  async function quickCopyAndExit(el) {
+    if (quickCopyPending) return;
+    quickCopyPending = true;
+    const btnEl = toolbarEl?.querySelector('[data-action="copy"]');
+    let copied = false;
+    try {
+      copied = await copyElement(el, btnEl);
+    } catch {
+      copied = false; // copyElement reports its own failures; this only unblocks
+    }
+    quickCopyPending = false;
+    if (!copied) return;
+    // Escaped, edited or shot against while the copy was in flight: the user
+    // changed their mind inside it, so the exit they pre-empted stays
+    // pre-empted.
+    if (!probeActive || editing || shotRun || selectedElement !== el) return;
+    // Escape's last stage, verbatim: the worker clears the badge and
+    // switches every frame off, then this frame switches itself off.
+    chrome.runtime.sendMessage({ type: "DEACTIVATE" });
+    deactivate();
+    showToast("Copied!");
   }
 
   // ----- The Screenshot button as a stop button -----
