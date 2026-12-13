@@ -439,6 +439,44 @@ body {
   margin-top: 2px;
 }
 
+/* A value the sheet states rather than sets: the toggle shortcut's default,
+   which the browser — not this page — owns and reassigns. Dressed as one cell
+   of a segmented group so the row reads the same as its neighbours. */
+.sp-spec-value {
+  flex: none;
+  font-family: var(--pnt-font-mono);
+  font-size: var(--pnt-text-sm);
+  color: var(--pnt-text-1);
+  background: var(--pnt-surface-2);
+  border: 1px solid var(--pnt-border-1);
+  border-radius: var(--pnt-radius-md);
+  padding: 3px 9px;
+}
+
+/* The recorder's two text actions, sitting in the row instead of under it:
+   .sp-reset's register without its standalone alignment. */
+.sp-spec-btn {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: var(--pnt-weight-medium) var(--pnt-text-sm)/var(--pnt-leading-tight) var(--pnt-font);
+  color: var(--pnt-text-3);
+  cursor: pointer;
+  transition: color var(--pnt-duration), transform var(--pnt-duration-fast) ease;
+}
+
+.sp-spec-btn:active { transform: scale(0.97); }
+
+.sp-spec-btn:hover { color: var(--pnt-accent); }
+
+.sp-spec-btn:focus-visible {
+  outline: 2px solid var(--pnt-accent);
+  outline-offset: 2px;
+  border-radius: var(--pnt-radius-xs);
+}
+
 /* Segmented control — a radiogroup collapsed to named values: a sunken group
    with the chosen value raised on the page ground. */
 .sp-seg {

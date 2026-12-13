@@ -21,6 +21,7 @@ const FAST = process.argv.includes("--fast");
 const SUITES = [
   ["tokens.mjs", "no literal colours, every theme complete, contrast floors"],
   ["mirror-drift.mjs", "the transcribed copies still match content.js"],
+  ["commands.mjs", "the toggle shortcut is declared once and wired to the one toggle"],
   ["edit-audit.mjs", "page writes still confined to one section"],
   ["placement.mjs", "the placement spec's own geometry matrix"],
   ["sim.mjs", "spec and implementation agree across viewports"],

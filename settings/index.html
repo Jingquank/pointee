@@ -231,6 +231,21 @@
             <div class="sp-sheet-group">
               <p class="sp-sheet-cat" aria-hidden="true">When you select</p>
               <div class="sp-spec">
+                <span class="sp-spec-label" id="lbl-shortcut">Keyboard shortcut</span>
+                <i class="sp-spec-leader" aria-hidden="true"></i>
+                <span class="sp-spec-value" id="shortcut-value">Ctrl+Shift+P</span>
+                <button type="button" class="sp-spec-btn" id="shortcut-record" aria-pressed="false">Record</button>
+                <button type="button" class="sp-spec-btn" id="shortcut-clear">Clear</button>
+              </div>
+              <p class="sp-note">
+                Toggles Point Mode from anywhere on a page — no trip to the
+                toolbar icon, and pressing it again switches back off.
+                <strong>Record</strong> binds the next combination you press
+                (a modifier is required); <strong>Clear</strong> switches the
+                shortcut off. It does not fire while you are typing in a
+                field, or in browser UI such as the address bar.
+              </p>
+              <div class="sp-spec">
                 <span class="sp-spec-label" id="lbl-c-quick">Quick copy on select</span>
                 <i class="sp-spec-leader" aria-hidden="true"></i>
                 <button type="button" class="sp-switch" role="switch" data-sw="copyQuickSelect" aria-labelledby="lbl-c-quick"></button>

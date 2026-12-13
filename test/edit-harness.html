@@ -367,6 +367,9 @@
       getURL: (path) => new URL("../" + path, location.href).href,
       sendMessage: (msg) => {
         if (msg && msg.type === "DEACTIVATE") setState(false);
+        // The content script's toggle shortcut asks the worker to flip; the
+        // stub flips its own state the same way togglePoint would.
+        if (msg && msg.type === "PNT_TOGGLE_POINT") setState(!active);
         // Stands in for background.js's stylesheet fetcher. It cannot stand in
         // for host permissions — nothing in a page can — so this proves the
         // content-script half: that a blocked sheet is asked for, parsed, and

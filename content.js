@@ -436,6 +436,69 @@
     }
   });
 
+  // ===== Toggle Shortcut =====
+  // One combination toggles Point Mode from the keyboard, bound in Settings
+  // (Copying → When you select → Record). Stored as one string —
+  // "ctrl+shift+KeyP": held modifiers lowercase in a fixed order, then the
+  // KeyboardEvent.code verbatim — or "" when switched off. It is a bespoke
+  // string pref, not a roster member: rosters enumerate values, a recorded
+  // combination is whichever keys the user pressed.
+  //
+  // Page-side rather than a manifest command, on evidence: suggested_key
+  // defaults are not applied to unpacked installs (checked in Brave, where
+  // the command registers with an empty shortcut), so the default would be
+  // a fiction for anyone loading the extension by hand, and reassigning it
+  // would mean hunting through the browser's shortcuts page for one row.
+  // Recording here binds instantly on every install kind. The cost is one
+  // always-on capture listener — it only ever compares against the stored
+  // combination (exact modifiers, so Ctrl+P and Ctrl+Shift+P stay distinct)
+  // and stays out of text fields, where typing wins.
+  const DEFAULT_POINT_SHORTCUT = "ctrl+shift+KeyP"; // Mirror in settings.js — change both.
+  let pointShortcut = DEFAULT_POINT_SHORTCUT;
+
+  function parsePointShortcut(value) {
+    if (typeof value !== "string" || !value) return null;
+    const parts = value.split("+");
+    const code = parts.pop();
+    if (!code || /^(ctrl|meta|alt|shift)$/i.test(code)) return null;
+    const held = { ctrl: false, meta: false, alt: false, shift: false };
+    for (const part of parts) {
+      const name = part.toLowerCase();
+      if (!(name in held)) return null;
+      held[name] = true;
+    }
+    return { code, ...held };
+  }
+
+  chrome.storage?.local.get("pointShortcut", (stored) => {
+    if (stored && typeof stored.pointShortcut === "string") pointShortcut = stored.pointShortcut;
+  });
+  chrome.storage?.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.pointShortcut && typeof changes.pointShortcut.newValue === "string") {
+      pointShortcut = changes.pointShortcut.newValue;
+    }
+  });
+
+  // Registered now, not in activate(): this listener is what turns the rest
+  // of the machinery on. It asks the worker to flip rather than toggling
+  // locally — the worker's activeTabs is the authority, and its broadcast
+  // reaches every frame (this one included) in step.
+  function onToggleShortcutKeyDown(e) {
+    if (e.repeat) return;
+    const s = parsePointShortcut(pointShortcut);
+    if (!s) return;
+    if (e.code !== s.code || e.ctrlKey !== s.ctrl || e.metaKey !== s.meta
+        || e.altKey !== s.alt || e.shiftKey !== s.shift) return;
+    // Typing wins: in a field the combination is not ours to take, the edit
+    // panel's own inputs included.
+    if (isTextEntry(e.target)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    chrome.runtime.sendMessage({ type: "PNT_TOGGLE_POINT" });
+  }
+  document.addEventListener("keydown", onToggleShortcutKeyDown, true);
+
   // The quiet-overlay preference paints entirely from CSS; this class is its
   // only JS surface. Held low (removed) whenever redline itself is off.
   function applyRedlineQuiet() {

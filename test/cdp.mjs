@@ -189,6 +189,13 @@ const HELPERS = `
     },
     edit: () => document.querySelector('#pnt-toolbar button[data-action="edit"]').click(),
     esc: () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+    // The toggle shortcut, as a recorded combination would arrive: physical
+    // code plus the exact modifiers held.
+    shortcut: (code, mods = {}) => document.dispatchEvent(new KeyboardEvent("keydown", {
+      key: code.replace(/^Key/, "").replace(/^Digit/, ""),
+      code, bubbles: true,
+      ctrlKey: !!mods.ctrl, metaKey: !!mods.meta, altKey: !!mods.alt, shiftKey: !!mods.shift,
+    })),
     undo: (shift) => document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "z", metaKey: true, shiftKey: !!shift, bubbles: true })),
     // One stepper since round four: the capsule under the field carries the
@@ -1467,6 +1474,57 @@ try {
     if (!seen.toast || !/Copying/.test(seen.toast)) {
       fail(`the click did nothing and said nothing: ${JSON.stringify(seen.toast)}`);
     }
+  });
+
+  await check("shortcut · the default combination toggles Point Mode on and off", async (fail) => {
+    await loadHarness(ws);
+    const seen = await evaluate(ws, `
+      window.__t.copyDefaults();
+      window.__t.prefs({ pointShortcut: "ctrl+shift+KeyP" });
+      window.__t.probeOff();
+      window.__t.shortcut("KeyP", { ctrl: true, shift: true });
+      const on = window.__pntHarness.isActive()
+        && document.documentElement.classList.contains("pnt-point-active");
+      const input = document.createElement("input");
+      document.body.appendChild(input);
+      input.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "P", code: "KeyP", bubbles: true, ctrlKey: true, shiftKey: true,
+      }));
+      const stillOnInField = window.__pntHarness.isActive();
+      input.remove();
+      window.__t.shortcut("KeyP", { ctrl: true, shift: true });
+      return {
+        on, stillOnInField,
+        off: !window.__pntHarness.isActive(),
+        classOff: !document.documentElement.classList.contains("pnt-point-active"),
+      };
+    `);
+    if (!seen.on) fail("Ctrl+Shift+P did not switch Point Mode on");
+    if (!seen.stillOnInField) fail("the combination fired while typing in a field");
+    if (!seen.off || !seen.classOff) fail("pressing it again did not switch Point Mode off cleanly");
+  });
+
+  await check("shortcut · a recorded combination replaces the default, and clearing disables it", async (fail) => {
+    await loadHarness(ws);
+    const seen = await evaluate(ws, `
+      window.__t.prefs({ pointShortcut: "alt+KeyX" });
+      window.__t.probeOff();
+      window.__t.shortcut("KeyP", { ctrl: true, shift: true });
+      const defaultIgnored = !window.__pntHarness.isActive();
+      window.__t.shortcut("KeyX", { alt: true });
+      const recordedOn = window.__pntHarness.isActive();
+      window.__t.shortcut("KeyX", { alt: true });
+      const recordedOff = !window.__pntHarness.isActive();
+      window.__t.prefs({ pointShortcut: "" });
+      window.__t.shortcut("KeyX", { alt: true });
+      const clearedOff = !window.__pntHarness.isActive();
+      window.__t.prefs({ pointShortcut: "ctrl+shift+KeyP" });
+      return { defaultIgnored, recordedOn, recordedOff, clearedOff };
+    `);
+    if (!seen.defaultIgnored) fail("the old default still fired after recording a new combination");
+    if (!seen.recordedOn) fail("the recorded combination did not switch Point Mode on");
+    if (!seen.recordedOff) fail("the recorded combination did not switch Point Mode back off");
+    if (!seen.clearedOff) fail("clearing the shortcut left it firing");
   });
 
   await check("copy · layout diagnosis reports the box the browser made", async (fail) => {
